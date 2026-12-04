@@ -29,3 +29,11 @@ policy:
   drop_n_last_frames: 7  # 训练时丢掉最后几帧，减少 padding 影响。
   optimizer_lr: 1.0e-4  # 主学习率。
   
+
+# 启用时将 dataset.root 指向带 reference_added 标签的数据集的 lerobot/ 目录。
+grasp_prior:
+  enabled: false            # 抓紧、抬升、前送、下放帧直接叠加先验损失。
+  orientation: true         # 命令参考与预测的相对朝向，旋转角误差（rad）。
+  tangential_position: true # 垂直于夹紧轴的二维相对位置误差（m）。
+  axial_distance: true      # 沿夹紧轴的有符号手距误差（m）。
+  weight: 0.1               # 总损失 = 原损失 + weight × 所启用分量的平方误差之和。

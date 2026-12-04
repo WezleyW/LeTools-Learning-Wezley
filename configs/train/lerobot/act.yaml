@@ -24,3 +24,11 @@ policy:
   chunk_size: 60  # 每次预测多长的动作序列。
   n_action_steps: 60  # 每次真正执行多少步动作。
   temporal_ensemble_coeff: null  # 推理时的时间集成参数。
+
+# 启用时将 dataset.root 指向带 reference_added 标签的数据集的 lerobot/ 目录。
+grasp_prior:
+  enabled: false            # 抓紧、抬升、前送、下放帧直接叠加先验损失。
+  orientation: true         # 命令参考与预测的相对朝向，旋转角误差（rad）。
+  tangential_position: true # 垂直于夹紧轴的二维相对位置误差（m）。
+  axial_distance: true      # 沿夹紧轴的有符号手距误差（m）。
+  weight: 0.1               # 总损失 = 原损失 + weight × 所启用分量的平方误差之和。

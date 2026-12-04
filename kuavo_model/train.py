@@ -211,17 +211,15 @@ def _resolve_resume_config_path(output_dir: Path) -> Path:
     )
 
 
-def _build_lerobot_train_command(config_path: Path, passthrough_args: list[str]) -> list[str]:
-    return ["-m", "lerobot.scripts.lerobot_train", f"--config_path={config_path}", *passthrough_args]
-
-
 def _build_command(
     config_path: Path,
     passthrough_args: list[str],
     launcher: str,
     accelerate_config: Path | None,
+    policy: str,
 ) -> list[str]:
-    lerobot_cmd = _build_lerobot_train_command(config_path, passthrough_args)
+    module = "kuavo_model.train_grasp" if policy in ("act", "diffusion") else "lerobot.scripts.lerobot_train"
+    lerobot_cmd = ["-m", module, f"--config_path={config_path}", *passthrough_args]
     if launcher == "python":
         return [sys.executable, *lerobot_cmd]
 
@@ -361,7 +359,7 @@ def main() -> int:
     if resume_from is not None:
         passthrough.append("--resume=true")
 
-    command = _build_command(config_path, passthrough, args.launcher, accelerate_config)
+    command = _build_command(config_path, passthrough, args.launcher, accelerate_config, args.policy)
     _print_summary(
         args.policy,
         args.mode,
