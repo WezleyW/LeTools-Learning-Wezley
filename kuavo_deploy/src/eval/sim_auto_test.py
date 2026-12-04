@@ -219,10 +219,10 @@ def run_single_episode(config, policy, preprocessor, postprocessor, episode, out
         # raise ValueError("stop for debug!")
         start_service(TriggerRequest())
 
-        # Prepare to collect every rewards and all the frames of the episode,
-        # from initial state to final state.
         rewards = []
-        cam_keys = [k for k in observation.keys() if "images" in k or "depth" in k]
+        cam_keys = []
+        if cfg.save_rollout_video:
+            cam_keys = [k for k in observation if "images" in k or "depth" in k]
 
         frame_temp_dirs = {}
         for k in cam_keys:
@@ -451,7 +451,7 @@ def kuavo_eval_autotest(config: KuavoConfig):
     log_model.info(f"🎯 Evaluation completed!")
     log_model.info(f"📊 Success count: {success_count}/{eval_episodes}")
     log_model.info(f"📈 Success rate: {success_count / eval_episodes:.2%}")
-    log_model.info(f"📁 Videos and logs saved to: {output_directory}")
+    log_model.info(f"📁 Evaluation output: {output_directory}")
     log_model.info("="*50)
     init_service.shutdown()
     pause_sub.unregister()

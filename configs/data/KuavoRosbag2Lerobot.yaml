@@ -14,8 +14,8 @@ hydra:  # Hydra 配置文件保存目录，仅供参数检查使用
 
 rosbag:
   mode: normal  # 可选: normal, resume, merge
-  rosbag_dir: /path/to/rosbags  # rosbag文件存放的目录。normal / resume 模式需要
-  target_dir: /path/to/target_dir  # 输出父目录；最终数据集会生成在 target_dir/lerobot
+  rosbag_dir: /home/wezley/data/rosbag_20261126_192857_repaired_relative_pose_correction  # rosbag文件存放的目录。normal / resume 模式需要
+  target_dir: /home/wezley/data/lerobot_20261126_192857_repaired_relative_pose_correction  # 输出父目录；最终数据集会生成在 target_dir/lerobot
   chunk_size: 100  # 分块流式处理每批帧数防止OOM，如果内存不足，可以适当减小该值（可选，默认 100）
   lerobot_dir_resume: /path/to/lerobot_resume  # resume 模式下，已有 lerobot 数据集的目录
   lerobot_dir_merge:
@@ -25,28 +25,28 @@ rosbag:
   parallel_workers: 4  # 并行进程数，建议使用4，若内存不足，可以适当减小该值
 
 dataset:
-  platform_type: "4pro"  # 硬件平台类型，可选: "4pro", "5w" 或 "5"，默认使用 configs/platform/platform_config.yaml 中的 default 值，比赛默认4pro
-  5w_wholebody: false  # 仅 platform_type=5w 时生效；追加4维下半身 state/action
+  platform_type: "5w"  # 硬件平台类型，可选: "4pro", "5w" 或 "5"，默认使用 configs/platform/platform_config.yaml 中的 default 值，比赛默认4pro
+  5w_wholebody: true  # 仅 platform_type=5w 时生效；追加4维下半身 state/action
   5w_base_move: false  # 仅 platform_type=5w 时生效；在 action 末尾追加 /cmd_vel 的 [vx, vy, vyaw]
-  eef_type: leju_claw # 末端执行器类型，仿真选择：rq2f85, 真机可选：leju_claw（夹爪）、qiangnao、sg100（灵巧手）
+  eef_type: sg100 # 末端执行器类型，仿真选择：rq2f85, 真机可选：leju_claw（夹爪）、qiangnao、sg100（灵巧手）
   which_arm: both  # 需要哪一只手臂的关节 + 图像数据，可选: left, right, both，注意图像数据会同时包含头部相机图像
  
-  task_description: "Pick and Place" # 任务描述，自定义
+  task_description: "Sort box v2.0 repaired" # 任务描述，自定义
 
-  train_hz: 10  # 训练数据的采样频率
+  train_hz: 30  # 训练数据的采样频率
   main_timeline: head_cam_h # 将哪个相机设为主相机，默认主相机来自：head_cam_h, 可选：wrist_cam_l, wrist_cam_r
   main_timeline_fps: 30 # 主相机的帧率，必须稳定，默认30帧
-  sample_drop: 10 # 丢弃episode前后的10帧
+  sample_drop: 5 # 丢弃episode前后的10帧
 
-  dex_dof_needed: 11  # 每只手保留的模型自由度，SG100 仅支持 1（开合标量）或 11（全关节）
-  is_binary: false  # 输出 0/1（0=张开，1=闭合），与 leju_claw 的夹爪语义一致
+  dex_dof_needed: 1  # 每只手保留的模型自由度，SG100 仅支持 1（开合标量）或 11（全关节）
+  is_binary: true  # 输出 0/1（0=张开，1=闭合），与 leju_claw 的夹爪语义一致
   dex_dof_offset: 0  # 手动兜底：单手内起始下标（0~10），右手不用加 11（代码自动加）
 
   # ===== SG100 二值化：手动设置判定关节的开合范围与闭合比例 =====
   sg100_binary_open: [0, 0]  # 判定关节完全张开时的原始值（弧度），[左手, 右手]
-  sg100_binary_close: [1.57, 1.57]  # 判定关节完全闭合时的原始值（弧度），[左手, 右手]
+  sg100_binary_close: [0.2, 0.2]  # 判定关节完全闭合时的原始值（弧度），[左手, 右手]
   sg100_binary_ratio: 0.1  # (q - open) / (close - open) > ratio 时判为闭合
 
   resize:
-    width: 848  # 图像缩放宽度，注意请先查看（推荐浏览器foxglove工具）rosbag中图像的原始尺寸，避免放大或缩小带来模糊或拉伸形变等问题
+    width: 640  # 图像缩放宽度，注意请先查看（推荐浏览器foxglove工具）rosbag中图像的原始尺寸，避免放大或缩小带来模糊或拉伸形变等问题
     height: 480  # 图像缩放高度，注意请先查看（推荐浏览器foxglove工具）rosbag中图像的原始尺寸，避免放大或缩小带来模糊或拉伸形变等问题

@@ -370,9 +370,12 @@ class ConfigInference:
     dagger_right_intervention_topic: str = "/dagger/vr/right_intervention"
     dagger_waist_on: bool = False  # Follow VR body pose while an active-side grip is held.
     dagger_waist_pose_max_speed: float = 1.0  # rad/s per joint; sent to KRC torso IK
+    save_rollout_video: bool = True  # Menu 4: record camera frames for episode videos.
 
 
     def validate(self):
+        if type(self.save_rollout_video) is not bool:
+            raise ValueError("save_rollout_video must be a boolean")
         if type(self.rtc_enabled) is not bool:
             raise ValueError("rtc_enabled must be a boolean")
         if self.rtc_enabled and (not self.async_inference or self.policy_type != "client"):
