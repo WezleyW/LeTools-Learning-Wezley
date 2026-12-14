@@ -1,4 +1,4 @@
-"""LeTools ACT/DP training entry point with optional offline Kuavo grasp supervision."""
+"""LeTools ACT/DP training with optional offline Kuavo grasp or wipe supervision."""
 
 from dataclasses import dataclass, field
 from functools import wraps
@@ -15,7 +15,7 @@ from lerobot.scripts import lerobot_train as trainer
 from lerobot.types import TransitionKey
 from lerobot.utils.import_utils import register_third_party_plugins
 
-from kuavo_model.grasp_prior import grasp_prior_loss
+from kuavo_model.grasp_prior import grasp_prior_loss, wipe_prior_loss
 
 
 @dataclass
@@ -44,17 +44,37 @@ class GraspPriorConfig:
 
 
 @dataclass
+class WipePriorConfig:
+    enabled: bool = False
+    weight: float = 0.1
+
+    def __post_init__(self):
+        if not math.isfinite(self.weight) or self.weight < 0:
+            raise ValueError("wipe_prior.weight must be finite and nonnegative.")
+
+    @property
+    def active(self):
+        return self.enabled and self.weight > 0
+
+    @property
+    def label_shapes(self):
+        return {"plane_normal": (3,), "plane_target": (1,), "stable_wipe_mask": (1,)}
+
+
+@dataclass
 class GraspTrainConfig(TrainPipelineConfig):
     grasp_prior: GraspPriorConfig = field(default_factory=GraspPriorConfig)
+    wipe_prior: WipePriorConfig = field(default_factory=WipePriorConfig)
 
 
 def prior_timestamps(options, meta, offsets):
     """Use the exact ACT/DP action offsets, including DP's past observation steps."""
     for key, shape in options.label_shapes.items():
         if key not in meta.features or tuple(meta.features[key]["shape"]) != shape:
-            raise ValueError(f"Grasp prior needs dataset feature {key!r} with shape {shape}. Check dataset.root.")
-    if list(meta.features["stable_grasp_mask"].get("names") or ()) != ["grasp", "lift", "transfer", "lower"]:
-        raise ValueError("stable_grasp_mask must use the order grasp, lift, transfer, lower.")
+            raise ValueError(f"Geometric prior needs dataset feature {key!r} with shape {shape}. Check dataset.root.")
+    if isinstance(options, GraspPriorConfig):
+        if list(meta.features["stable_grasp_mask"].get("names") or ()) != ["grasp", "lift", "transfer", "lower"]:
+            raise ValueError("stable_grasp_mask must use the order grasp, lift, transfer, lower.")
     action = meta.features["action"]
     names = action.get("names")
     if isinstance(names, dict):
@@ -62,6 +82,8 @@ def prior_timestamps(options, meta, offsets):
     expected = [f"zarm_{side}{i}_link" for side in ("l", "r") for i in range(1, 8)]
     if tuple(action["shape"]) != (20,) or not names or list(names[:7]) + list(names[8:15]) != expected:
         raise ValueError("FK requires the S400062 20-D absolute joint action with left/right arms at 0:7 and 8:15.")
+    if isinstance(options, WipePriorConfig) and list(names[16:20]) != [f"wheel_lower_joint_{i}" for i in range(4)]:
+        raise ValueError("Wipe FK requires the four Kuavo 5W lower-body joints at action indices 16:20.")
     return {**offsets, **{k: offsets["action"] for k in options.label_shapes}}
 
 
@@ -89,6 +111,8 @@ def attach_training_loss(policy, options, unnormalize):
     base_forward = policy.forward
     act = policy.config.type == "act"
     prediction_layer = policy.model if act else policy.diffusion.unet
+    wipe = isinstance(options, WipePriorConfig)
+    metric = "wipe_prior_loss" if wipe else "grasp_prior_loss"
 
     @wraps(base_forward)
     def forward(batch, *args, **kwargs):
@@ -97,16 +121,20 @@ def attach_training_loss(policy, options, unnormalize):
         def observe_prediction(module, inputs, output):
             nonlocal prior
             actions = output[0] if act else clean_diffusion_action(policy.diffusion, inputs[0], inputs[1], output)
-            prior = grasp_prior_loss(
-                unnormalize(actions.float()), batch, orientation=options.orientation,
-                tangential=options.tangential_position, axial=options.axial_distance,
-            )
+            physical = unnormalize(actions.float())
+            if wipe:
+                prior = wipe_prior_loss(physical, batch)
+            else:
+                prior = grasp_prior_loss(
+                    physical, batch, orientation=options.orientation,
+                    tangential=options.tangential_position, axial=options.axial_distance,
+                )
 
         with prediction_layer.register_forward_hook(observe_prediction):
             base, metrics = base_forward(batch, *args, **kwargs)
         if prior is None:
-            raise RuntimeError("The policy forward did not produce an action for the grasp loss.")
-        return base + options.weight * prior, {**(metrics or {}), "grasp_prior_loss": prior.detach().item()}
+            raise RuntimeError(f"The policy forward did not produce an action for {metric}.")
+        return base + options.weight * prior, {**(metrics or {}), metric: prior.detach().item()}
 
     policy.forward = forward
 
@@ -116,7 +144,9 @@ def train(cfg: GraspTrainConfig):
     # This entry point has already parsed the extended training config. The policy/checkpoint
     # format and inference processors remain the standard LeRobot ones.
     run = trainer.train.__wrapped__
-    options = cfg.grasp_prior
+    if cfg.grasp_prior.active and cfg.wipe_prior.active:
+        raise ValueError("Enable only one of grasp_prior and wipe_prior for a dataset.")
+    options = cfg.wipe_prior if cfg.wipe_prior.active else cfg.grasp_prior
     if not options.active:
         return run(cfg)
 

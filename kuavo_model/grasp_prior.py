@@ -1,4 +1,4 @@
-"""S400062 bimanual command-space supervision. Positions in metres, joint angles in radians."""
+"""S400062 command-space supervision. Positions in metres, joint angles in radians."""
 
 import torch
 from torch import Tensor
@@ -19,6 +19,16 @@ _ORIGINS = (
 )
 _AXES = ("y", "x", "z", "y", "z", "x", "y")
 
+# From base_link to waist_yaw_link, with the fixed base_to_joint offset folded
+# into the knee origin. Same URDF and TCP as STAND_erase_blackboard.
+_LOWER_ORIGINS = (
+    (0.098, 0.0, 0.4155),
+    (-0.46521, 0.0, 0.18325),
+    (0.48296, 0.0, 0.12941),
+    (0.0, 0.0, 0.235),
+)
+_LOWER_AXES = ("y", "y", "y", "z")
+
 
 def _axis_rotation(angle: Tensor, axis: str) -> Tensor:
     c, s = angle.cos(), angle.sin()
@@ -30,6 +40,18 @@ def _axis_rotation(angle: Tensor, axis: str) -> Tensor:
     else:
         entries = (c, -s, zero, s, c, zero, zero, zero, one)
     return torch.stack(entries, dim=-1).reshape(*angle.shape, 3, 3)
+
+
+def _arm_fk(joints: Tensor, origins: Tensor) -> tuple[Tensor, Tensor]:
+    """TCP pose in waist_yaw_link for one arm or both arms in parallel."""
+    position = origins[0]
+    rotation = _axis_rotation(joints[..., 0], _AXES[0])
+    for i in range(1, 7):
+        if i >= 3:  # The second and third shoulder joint origins coincide with the first.
+            position = position + (rotation @ origins[i].unsqueeze(-1)).squeeze(-1)
+        rotation = rotation @ _axis_rotation(joints[..., i], _AXES[i])
+    position = position + (rotation @ origins[7].unsqueeze(-1)).squeeze(-1)
+    return position, rotation
 
 
 def right_tcp_in_left(action_rad: Tensor) -> tuple[Tensor, Tensor]:
@@ -44,17 +66,47 @@ def right_tcp_in_left(action_rad: Tensor) -> tuple[Tensor, Tensor]:
         joints = torch.stack((action_rad[..., :7], action_rad[..., 8:15]), dim=-2)
         if joints.dtype != torch.float64:
             joints = joints.float()
-        origins = joints.new_tensor(_ORIGINS)
-        position = origins[0]
-        rotation = _axis_rotation(joints[..., 0], _AXES[0])
-        for i in range(1, 7):
-            if i >= 3:  # The second and third shoulder joint origins coincide with the first.
-                position = position + (rotation @ origins[i].unsqueeze(-1)).squeeze(-1)
-            rotation = rotation @ _axis_rotation(joints[..., i], _AXES[i])
-        position = position + (rotation @ origins[7].unsqueeze(-1)).squeeze(-1)
+        position, rotation = _arm_fk(joints, joints.new_tensor(_ORIGINS))
         left_inverse = rotation[..., 0, :, :].transpose(-1, -2)
         right_offset = position[..., 1, :] - position[..., 0, :]
         return (left_inverse @ right_offset.unsqueeze(-1)).squeeze(-1), left_inverse @ rotation[..., 1, :, :]
+
+
+def right_tcp_in_base(action_rad: Tensor) -> Tensor:
+    """Position of zarm_r7_end_effector in base_link for a 20-D Kuavo 5W command."""
+    if action_rad.shape[-1] != 20:
+        raise ValueError(f"S400062 wipe prior expects a 20-D whole-body action, got {action_rad.shape}.")
+    with torch.autocast(device_type=action_rad.device.type, enabled=False):
+        q = action_rad if action_rad.dtype == torch.float64 else action_rad.float()
+        position, _ = _arm_fk(q[..., 8:15], q.new_tensor(_ORIGINS)[:, 1])
+        origins = q.new_tensor(_LOWER_ORIGINS)
+        # Express the point in each parent frame, waist yaw back to the base.
+        for i in reversed(range(4)):
+            rotation = _axis_rotation(q[..., 16 + i], _LOWER_AXES[i])
+            position = origins[i] + (rotation @ position.unsqueeze(-1)).squeeze(-1)
+        return position
+
+
+def wipe_prior_loss(action_rad: Tensor, batch: dict[str, Tensor]) -> Tensor:
+    """Mean squared right TCP distance to n.T @ p = plane_target over real wipe frames."""
+    if action_rad.ndim != 3:
+        raise ValueError(f"Expected physical action chunk [batch, time, 20], got {action_rad.shape}.")
+    frames = action_rad.shape[:2]
+    normal = batch["plane_normal"]
+    target = batch["plane_target"]
+    mask = batch["stable_wipe_mask"]
+    padding = batch["action_is_pad"]
+    # LeRobot may collate shape-(1,) features as scalars. Never squeeze the time axis.
+    if target.shape == (*frames, 1):
+        target = target[..., 0]
+    if mask.shape == (*frames, 1):
+        mask = mask[..., 0]
+    if normal.shape != (*frames, 3) or target.shape != frames or mask.shape != frames or padding.shape != frames:
+        raise ValueError("Wipe plane, mask and padding must match the action horizon.")
+    valid = mask.bool() & ~padding.bool()
+    position = right_tcp_in_base(action_rad)
+    distance = (position * normal.to(position)).sum(dim=-1) - target.to(position)
+    return torch.where(valid, distance, 0.0).square().sum() / valid.sum().clamp_min(1)
 
 
 def _rotation_angle(predicted: Tensor, target: Tensor) -> Tensor:
