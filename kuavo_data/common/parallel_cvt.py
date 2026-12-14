@@ -190,6 +190,7 @@ def _convert_kuavo_shard(job: dict) -> None:
     dataset = cvt.create_empty_dataset_chunked(
         repo_id=f"lerobot/{shard_target.name}",
         robot_type=f"kuavo-{kuavo.PLATFORM_TYPE}",
+        annotation_kind=job["annotation_kind"],
         mode="video",
         dataset_config=_writer_config(job),
         root=str(output_dir),
@@ -220,6 +221,7 @@ def run_parallel_conversion(
     output_dir: Path,
     chunk_size: int,
     workers: int,
+    annotation_kind: str | None = None,
     keep_shards: bool = False,
     image_writer_threads: int = 8,
 ) -> Path:
@@ -227,6 +229,10 @@ def run_parallel_conversion(
         raise ValueError(f"Unsupported converter kind: {kind}")
     if not bag_files:
         raise FileNotFoundError("No .bag files to convert")
+
+    if kind == "kuavo" and annotation_kind is None:
+        from kuavo_data.common import grasp_annotations
+        annotation_kind = grasp_annotations.annotation_kind(bag_files)
 
     shard_root = target_dir / SHARD_DIRNAME
     if shard_root.exists():
@@ -249,6 +255,7 @@ def run_parallel_conversion(
         jobs.append(
             {
                 "kind": kind,
+                "annotation_kind": annotation_kind,
                 "shard_id": shard_id,
                 "cfg_yaml": str(cfg_yaml),
                 "bag_files": [str(path) for path in shard_bags],

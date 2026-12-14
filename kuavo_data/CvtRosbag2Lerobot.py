@@ -38,11 +38,13 @@
 """
 import lerobot_patches.custom_patches  # Ensure custom patches are applied, DON'T REMOVE THIS LINE!
 import os
+import json
 import gc
 import shutil
 import tempfile
 import time
 import concurrent.futures
+from contextlib import nullcontext
 from pathlib import Path
 import numpy as np
 import torch
@@ -58,6 +60,7 @@ from lerobot.datasets.compute_stats import compute_episode_stats
 from lerobot.datasets.feature_utils import validate_episode_buffer
 import dataclasses
 from kuavo_data.common import kuavo_dataset as kuavo
+from kuavo_data.common import grasp_annotations
 from kuavo_data.common.config_platform import (
     get_arm_joint_slice,
     get_lower_body_joint_slice,
@@ -468,6 +471,7 @@ def create_empty_dataset_chunked(
     *,
     has_velocity: bool = False,
     has_effort: bool = False,
+    annotation_kind: str = "none",
     dataset_config: DatasetConfig = DEFAULT_DATASET_CONFIG,
     root: str,
 ) -> LeRobotDataset:
@@ -506,6 +510,8 @@ def create_empty_dataset_chunked(
             }
         },
     }
+
+    features.update(grasp_annotations.FEATURES_BY_KIND[annotation_kind])
 
     if has_velocity:
         features["observation.velocity"] = {
@@ -678,6 +684,7 @@ def populate_dataset_chunked(
         bag_t0 = time.perf_counter()
         
         try:
+            annotations = grasp_annotations.EpisodeAnnotations.read(ep_path, dataset.features)
             # Fresh reader per bag so H.265/JPEG topic maps do not leak across episodes.
             bag_reader = kuavo.KuavoRosbagReader()
             bag_reader.configure_for_bag(str(ep_path))
@@ -891,6 +898,9 @@ def populate_dataset_chunked(
                 if effort is not None:
                     frame["observation.effort"] = effort
                 
+                if annotations is not None:
+                    # Use the receipt of the exact arm action selected by the aligner.
+                    frame.update(annotations.at_action(aligned_frame["action.kuavo_arm_traj"]["timestamp"]))
                 frames_buffer.append(frame)
                 frame_count[0] += 1
 
@@ -1002,6 +1012,8 @@ def populate_dataset_chunked(
             conversion_timings.append(timing)
             _log_bag_conversion_timing(timing)
             
+        except grasp_annotations.AnnotationError:
+            raise
         except Exception as e:
             log_print.error(f"Error processing {ep_path}: {e}")
             import traceback
@@ -1033,6 +1045,8 @@ def port_kuavo_rosbag_chunked(
     dataset_config: DatasetConfig = DEFAULT_DATASET_CONFIG,
     root: str,
     n: int | None = None,
+    bag_files: list[Path] | None = None,
+    annotation_kind: str | None = None,
     chunk_size: int = 100,
     platform_type: str = "4pro",
 ):
@@ -1045,30 +1059,18 @@ def port_kuavo_rosbag_chunked(
         task: 任务描述
         chunk_size: 每个chunk的帧数（默认100）
     """
-    bag_reader = kuavo.KuavoRosbagReader()
-    bag_files = bag_reader.list_bag_files(raw_dir)
-    if not bag_files:
-        log_print.error(
-            f"No .bag files found in rosbag_dir(s). Check that paths exist and contain *.bag. "
-            f"Looked in: {raw_dir}"
-        )
-        raise FileNotFoundError(f"No .bag files in: {raw_dir}")
+    if bag_files is None:
+        bag_files = _select_kuavo_bag_files(raw_dir, n)
+    selected = bag_files if episodes is None else [bag_files[i] for i in episodes]
+    if annotation_kind is None:
+        annotation_kind = grasp_annotations.annotation_kind(selected)
 
-    log_print.info(f"Found {len(bag_files)} bag file(s) in rosbag dir: {raw_dir}")
-    
-    if isinstance(n, int) and n > 0:
-        num_available_bags = len(bag_files)
-        if n > num_available_bags:
-            log_print.warning(f"Requested {n} bags, but only {num_available_bags} available. Using all available bags.")
-            n = num_available_bags
-        select_idx = np.random.choice(num_available_bags, n, replace=False)
-        bag_files = [bag_files[i] for i in select_idx]
-    
     dataset = create_empty_dataset_chunked(
         repo_id,
         robot_type=f"kuavo-{platform_type}",
         mode=mode,
         has_effort=False,
+        annotation_kind=annotation_kind,
         has_velocity=False,
         dataset_config=dataset_config,
         root=root,
@@ -1096,33 +1098,23 @@ def resume_kuavo_rosbag_chunked(
     episodes: list[int] | None = None,
     dataset_config: DatasetConfig = DEFAULT_DATASET_CONFIG,
     n: int | None = None,
+    bag_files: list[Path] | None = None,
+    annotation_kind: str | None = None,
     chunk_size: int = 100,
     platform_type: str = "4pro",
 ) -> LeRobotDataset:
-    bag_reader = kuavo.KuavoRosbagReader()
-    bag_files = bag_reader.list_bag_files(raw_dir)
-    if not bag_files:
-        log_print.error(
-            f"No .bag files found in rosbag_dir(s). Check that paths exist and contain *.bag. "
-            f"Looked in: {raw_dir}"
-        )
-        raise FileNotFoundError(f"No .bag files in: {raw_dir}")
-
-    log_print.info(f"Found {len(bag_files)} bag file(s) in rosbag dir: {raw_dir}")
-
-    if isinstance(n, int) and n > 0:
-        num_available_bags = len(bag_files)
-        if n > num_available_bags:
-            log_print.warning(f"Requested {n} bags, but only {num_available_bags} available. Using all available bags.")
-            n = num_available_bags
-        select_idx = np.random.choice(num_available_bags, n, replace=False)
-        bag_files = [bag_files[i] for i in select_idx]
+    if bag_files is None:
+        bag_files = _select_kuavo_bag_files(raw_dir, n)
+    selected = bag_files if episodes is None else [bag_files[i] for i in episodes]
+    if annotation_kind is None:
+        annotation_kind = grasp_annotations.annotation_kind(selected)
 
     dataset = resume_dataset_chunked(
         repo_id=repo_id,
         dataset_config=dataset_config,
         root=str(resume_root),
     )
+    grasp_annotations.validate_dataset_features(dataset.features, annotation_kind)
 
     dataset = populate_dataset_chunked(
         dataset,
@@ -1151,12 +1143,13 @@ def merge_lerobot_datasets(
         shutil.rmtree(output_dir)
     datasets = load_merge_sources(source_dirs)
     output_repo_id = infer_local_repo_id(output_dir)
-    merged = merge_datasets(
-        datasets=datasets,
-        output_repo_id=output_repo_id,
-        output_dir=output_dir,
-    )
-    return merged
+    annotated = grasp_annotations.REFERENCE in datasets[0].features
+    with grasp_annotations.preserve_matrices_during_merge() if annotated else nullcontext():
+        return merge_datasets(
+            datasets=datasets,
+            output_repo_id=output_repo_id,
+            output_dir=output_dir,
+        )
 
 
 @hydra.main(
@@ -1249,14 +1242,16 @@ def main(cfg: DictConfig):
             raise ValueError("rosbag_dir and target_dir/lerobot cannot be the same.")
         task_name = raw_dir.name
         repo_id = f"lerobot/{task_name}"
+        bag_files = _select_kuavo_bag_files(raw_dir, n)
+        annotation_kind = grasp_annotations.annotation_kind(bag_files)
         output_dir = ensure_clean_lerobot_output_dir(target_dir)
         ran_parallel = False
         if use_parallel and parallel_workers > 1:
-            bag_files = _select_kuavo_bag_files(raw_dir, n)
             if len(bag_files) > 1:
                 log_print.info("Parallel conversion: workers=%s", min(parallel_workers, len(bag_files)))
                 run_parallel_conversion(
                     kind="kuavo",
+                    annotation_kind=annotation_kind,
                     cfg=cfg,
                     bag_files=bag_files,
                     target_dir=target_dir,
@@ -1278,7 +1273,8 @@ def main(cfg: DictConfig):
                 task=kuavo.TASK_DESCRIPTION,
                 mode="video",
                 root=str(output_dir),
-                n=n,
+                bag_files=bag_files,
+                annotation_kind=annotation_kind,
                 chunk_size=chunk_size,
                 platform_type=kuavo.PLATFORM_TYPE,
             )
@@ -1290,6 +1286,10 @@ def main(cfg: DictConfig):
             raise ValueError("resume mode requires `rosbag.rosbag_dir`.")
         if resume_source is None:
             raise ValueError("resume mode requires `rosbag.lerobot_dir_resume`.")
+        bag_files = _select_kuavo_bag_files(raw_dir, n)
+        source_features = json.loads((resume_source / "meta/info.json").read_text())["features"]
+        annotation_kind = grasp_annotations.annotation_kind(bag_files)
+        grasp_annotations.validate_dataset_features(source_features, annotation_kind)
         resume_target = prepare_resume_target(resume_source, output_dir)
         repo_id = infer_local_repo_id(output_dir)
         resume_kuavo_rosbag_chunked(
@@ -1297,7 +1297,8 @@ def main(cfg: DictConfig):
             repo_id=repo_id,
             resume_root=resume_target,
             task=kuavo.TASK_DESCRIPTION,
-            n=n,
+            bag_files=bag_files,
+            annotation_kind=annotation_kind,
             chunk_size=chunk_size,
             platform_type=kuavo.PLATFORM_TYPE,
         )
@@ -1315,8 +1316,19 @@ def main(cfg: DictConfig):
 
 
 def _select_kuavo_bag_files(raw_dir: Path, n: int | None) -> list[Path]:
+    raw_dir = Path(raw_dir)
     bag_reader = kuavo.KuavoRosbagReader()
     bag_files = [Path(path) for path in bag_reader.list_bag_files(raw_dir)]
+    manifest = raw_dir.parent / "manifest.json"
+    if not bag_files and raw_dir.name in ("success", "failure") and manifest.is_file():
+        # Paired repair archives also contain episode.bag. Use the published repaired bags.
+        rows = json.loads(manifest.read_text())["episodes"]
+        rounds = sorted(Path(row["directory"]) for row in rows
+                        if Path(row["directory"]).parent == Path(raw_dir.name))
+        bag_files = [raw_dir / path.name / "episode_repaired.bag" for path in rounds]
+        for bag in bag_files:
+            if not bag.is_file():
+                raise FileNotFoundError(f"Missing repaired bag listed in {manifest}: {bag}")
     if not bag_files:
         log_print.error(
             "No .bag files found in rosbag_dir(s). Check that paths exist and contain *.bag. "

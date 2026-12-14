@@ -44,7 +44,7 @@ lerobot_config_types.PolicyFeature = PolicyFeature
 sys.modules["lerobot.configs.types"] = lerobot_config_types
 
 
-from lerobot.datasets.compute_stats import (get_feature_stats, 
+from lerobot.datasets.compute_stats import (DEFAULT_QUANTILES, get_feature_stats,
                                             sample_indices, 
                                             load_image_as_numpy,
                                             auto_downsample_height_width
@@ -89,6 +89,23 @@ def custom_sample_depth(data, sampled_indices):
     # Convert the list to a numpy array of shape (N, 1, H, W)
     return np.array(sampled_depth_maps)
 
+_REPAIR_MASKS = {"stable_grasp_mask", "stable_wipe_mask"}
+_REPAIR_LABELS = _REPAIR_MASKS | {"command_reference_right_in_left", "plane_normal", "plane_target"}
+
+
+def repair_annotation_stats(key, data):
+    if key in _REPAIR_MASKS:
+        # Statistics only; the stored feature stays boolean.
+        return get_feature_stats(data.astype(np.uint8), axis=0, keepdims=False)
+    # Pose and plane references are constant per episode. Avoid spurious float32 variance.
+    reference = data[0].astype(np.float64)
+    if not np.all(data == reference):
+        raise ValueError(f"Expected a constant {key} per episode")
+    stats = {k: reference for k in ("min", "max", "mean")}
+    stats.update({f"q{int(q * 100):02d}": reference for q in DEFAULT_QUANTILES})
+    return {**stats, "std": np.zeros_like(reference), "count": np.array([len(data)])}
+
+
 def compute_episode_stats(episode_data: dict[str, list[str] | np.ndarray], features: dict) -> dict:
     ep_stats = {}
     sampled_indices = sample_indices(len(episode_data["action"]))
@@ -99,6 +116,9 @@ def compute_episode_stats(episode_data: dict[str, list[str] | np.ndarray], featu
             ep_ft_array = custom_sample_images(data, sampled_indices)  # data is a list of image paths
             axes_to_reduce = (0, 2, 3)  # keep channel dim
             keepdims = True
+        elif key in _REPAIR_LABELS:
+            ep_stats[key] = repair_annotation_stats(key, data)
+            continue
         elif features[key]["dtype"] == "uint16":
             ep_ft_array = custom_sample_depth(data, sampled_indices)  # data is already a np.ndarray
             axes_to_reduce = (0, 2, 3)  # compute stats over the first axis
@@ -128,6 +148,23 @@ def compute_episode_stats(episode_data: dict[str, list[str] | np.ndarray], featu
 
 lerobot_datasets_compute_stats.compute_episode_stats = compute_episode_stats
 sys.modules["lerobot.datasets.compute_stats"] = lerobot_datasets_compute_stats
+
+# DatasetWriter may already have imported its own reference to the upstream function.
+# Keep its existing statistics for ordinary features.
+dataset_writer = importlib.import_module("lerobot.datasets.dataset_writer")
+_original_writer_stats = dataset_writer.compute_episode_stats
+
+
+def writer_stats_with_repair_annotations(episode_data, features):
+    labels = _REPAIR_LABELS.intersection(episode_data)
+    if not labels:
+        return _original_writer_stats(episode_data, features)
+    result = _original_writer_stats({k: v for k, v in episode_data.items() if k not in labels}, features)
+    result.update({k: repair_annotation_stats(k, episode_data[k]) for k in labels})
+    return result
+
+
+dataset_writer.compute_episode_stats = writer_stats_with_repair_annotations
 
 
 
