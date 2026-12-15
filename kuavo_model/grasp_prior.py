@@ -128,7 +128,7 @@ def grasp_prior_loss(
     tangential: bool,
     axial: bool,
 ) -> Tensor:
-    """Mean squared geometric error for real action frames in grasp/lift/transfer/lower.
+    """Mean squared geometric error for real action frames in lift/transfer/lower.
 
     action_rad contains predicted, unnormalized 20-D actions at the same [B, T] offsets
     as the two references and the four-channel stage mask. Returns an unweighted scalar.
@@ -143,7 +143,8 @@ def grasp_prior_loss(
     frames = action_rad.shape[:2]
     if stages.shape != (*frames, 4) or padding.shape != frames or target.shape != (*frames, 4, 4):
         raise ValueError("Grasp supervision stages, padding and command references must match the action horizon.")
-    valid = stages.bool().any(dim=-1) & ~padding.bool()
+    # Channel 0 (grasp) includes the approach and closing motion, before stable contact.
+    valid = stages[..., 1:].bool().any(dim=-1) & ~padding.bool()
     with torch.autocast(device_type=action_rad.device.type, enabled=False):
         p_pred, r_pred = right_tcp_in_left(action_rad)
         target = target.to(p_pred)
