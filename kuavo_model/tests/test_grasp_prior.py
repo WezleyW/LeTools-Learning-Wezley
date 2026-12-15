@@ -4,7 +4,7 @@ import unittest
 
 import torch
 
-from kuavo_model.grasp_prior import grasp_prior_loss, right_tcp_in_left
+from kuavo_model.grasp_prior import relative_pose_prior_loss, right_tcp_in_left
 
 
 class GraspPriorTest(unittest.TestCase):
@@ -22,7 +22,7 @@ class GraspPriorTest(unittest.TestCase):
             "command_reference_right_in_left": target,
         }
 
-        loss = grasp_prior_loss(action, batch, orientation=True, tangential=True, axial=True)
+        loss = relative_pose_prior_loss(action, batch)
         self.assertAlmostEqual(loss.item(), (.01**2 + .02**2 + .03**2) / 3)
         grad, = torch.autograd.grad(loss, action)
         self.assertEqual(grad.abs().sum(-1).gt(0).tolist(), [[False, True, True, True, False, False]])
@@ -36,6 +36,20 @@ class GraspPriorTest(unittest.TestCase):
             "action_is_pad": torch.zeros(2, 3, dtype=torch.bool),
             "command_reference_right_in_left": torch.eye(4).repeat(2, 3, 1, 1),
         }
-        loss = grasp_prior_loss(action, batch, orientation=True, tangential=True, axial=True)
+        loss = relative_pose_prior_loss(action, batch)
         self.assertEqual(loss.item(), 0.)
         self.assertEqual(torch.autograd.grad(loss, action)[0].count_nonzero().item(), 0)
+
+    def test_complete_pose_without_axis_reference(self):
+        action = torch.zeros(1, 1, 20, dtype=torch.float64, requires_grad=True)
+        pos, rot = right_tcp_in_left(action.detach())
+        target = torch.eye(4, dtype=action.dtype).reshape(1, 1, 4, 4)
+        target[..., :3, 3] = pos + action.new_tensor([.01, -.02, .03])
+        target[..., :3, :3] = rot @ action.new_tensor([[0, -1, 0], [1, 0, 0], [0, 0, 1]])
+        loss = relative_pose_prior_loss(action, {
+            "stable_grasp_mask": torch.tensor([[[False, False, True, False]]]),
+            "action_is_pad": torch.tensor([[False]]),
+            "command_reference_right_in_left": target,
+        })
+        self.assertAlmostEqual(loss.item(), .01**2 + .02**2 + .03**2 + (torch.pi / 2)**2)
+        self.assertTrue(torch.isfinite(torch.autograd.grad(loss, action)[0]).all())

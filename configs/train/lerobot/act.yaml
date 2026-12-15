@@ -25,16 +25,9 @@ policy:
   n_action_steps: 60  # 每次真正执行多少步动作。
   temporal_ensemble_coeff: null  # 推理时的时间集成参数。
 
-# TASK4：使用含 command_reference_right_in_left、stable_grasp_mask 的 STAND 数据集，关闭 wipe_prior。
-# 若只启用切向或轴向位置约束之一，还需 reference_right_in_left 提供实测夹紧轴。
-grasp_prior:
-  enabled: false            # 仅约束抓紧、抬升、前送、下放阶段的非填充帧。
-  orientation: true         # 右手相对左手的朝向与指令参考朝向之间的旋转角（rad）。
-  tangential_position: true # 双手相对位置误差在垂直于夹紧轴的平面内的分量（m）。
-  axial_distance: true      # 双手相对位置误差沿夹紧轴的分量（m）。
-  weight: 0.1               # 总损失 = 原损失 + weight × 有效帧上各启用分量平方和的均值。
-
-# TASK3：使用含 plane_normal、plane_target、stable_wipe_mask 的 STAND 数据集，关闭 grasp_prior。
-wipe_prior:
-  enabled: false
-  weight: 0.1               # 仅对有效擦拭帧，叠加右手末端到目标平面的法向距离平方均值（m²）。
+# STAND：全身 FK（含腰部），权重为 0 时跳过对应项，两项均为 0 时仅训练原始 ACT。
+# 任务几何项需带 STAND 标签，每个连续阶段首尾各排除 0.4 秒（30 Hz 下各 12 帧）。
+# TASK3：擦拭时的右手平面法向距离。TASK4：合并抬升、前送、下放，约束右手相对左手位姿。
+STAND_extra_loss:
+  absolute_weight: 0.1       # 全部有效帧，双手在 base_link 下的 6D 指令位姿，对齐数据集 action。
+  task_geometry_weight: 0.1  # 稳定阶段，对齐数据集的任务几何先验。

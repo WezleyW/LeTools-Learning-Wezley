@@ -5,13 +5,13 @@ import unittest
 
 import torch
 
-from kuavo_model.train_grasp import WipePriorConfig, prior_timestamps, wipe_core_mask
+from kuavo_model.train_grasp import prior_timestamps, stable_core_mask
 
 
 class WipeWindowTest(unittest.TestCase):
     def test_act_and_diffusion_match_full_episode(self):
-        options = WipePriorConfig(enabled=True)
-        features = {key: {"shape": shape} for key, shape in options.label_shapes.items()}
+        features = {"plane_normal": {"shape": (3,)}, "plane_target": {"shape": (1,)},
+                    "stable_wipe_mask": {"shape": (1,)}}
         names = []
         for side in ("l", "r"):
             names.extend(f"zarm_{side}{i}_link" for i in range(1, 8))
@@ -29,7 +29,7 @@ class WipeWindowTest(unittest.TestCase):
         for start, horizon in ((0, 60), (-1, 16)):
             with self.subTest(start=start, horizon=horizon):
                 times = [i / meta.fps for i in range(start, start + horizon)]
-                windows = prior_timestamps(options, meta, {"action": times})
+                windows = prior_timestamps(meta, {"action": times})
                 for key in ("action", "plane_normal", "plane_target"):
                     self.assertEqual(windows[key], times)
                 offsets = [round(t * meta.fps) for t in windows["stable_wipe_mask"]]
@@ -37,12 +37,12 @@ class WipeWindowTest(unittest.TestCase):
                 indices = anchors + torch.tensor(offsets)
                 pad = (indices < 0) | (indices >= len(episode))
                 mask = episode[indices.clamp(0, len(episode) - 1)]
-                actual = wipe_core_mask(mask.unsqueeze(-1), pad, horizon)
+                actual = stable_core_mask(mask.unsqueeze(-1), pad, horizon)
                 actions = anchors + torch.arange(start, start + horizon)
                 torch.testing.assert_close(actual, expected[actions.clamp(0, len(episode) - 1)])
 
     def test_multiple_wipes_and_single_frame_core(self):
         mask = torch.ones(1, 25 + 1 + 25, dtype=torch.bool)
         mask[:, 25] = False
-        core = wipe_core_mask(mask, torch.zeros_like(mask), horizon=27)
+        core = stable_core_mask(mask, torch.zeros_like(mask), horizon=27)
         self.assertEqual(core.nonzero().tolist(), [[0, 0], [0, 26]])

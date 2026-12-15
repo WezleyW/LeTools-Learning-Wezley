@@ -4,7 +4,7 @@ import unittest
 
 import torch
 
-from kuavo_model.grasp_prior import right_tcp_in_base, wipe_prior_loss
+from kuavo_model.grasp_prior import relative_pose_prior_loss, right_tcp_in_base
 
 
 class WipePriorTest(unittest.TestCase):
@@ -29,7 +29,7 @@ class WipePriorTest(unittest.TestCase):
             "stable_wipe_mask": torch.tensor([[True, True, False, True]]),
             "action_is_pad": torch.tensor([[False, False, False, True]]),
         }
-        loss = wipe_prior_loss(action, batch)
+        loss = relative_pose_prior_loss(action, batch)
         self.assertAlmostEqual(loss.item(), (.01**2 + .02**2) / 2)
         grad, = torch.autograd.grad(loss, action)
         self.assertEqual(grad[:, 2:].count_nonzero().item(), 0)
@@ -39,7 +39,7 @@ class WipePriorTest(unittest.TestCase):
         self.assertGreater(grad[..., 16:].abs().sum().item(), 0)
 
         batch["stable_wipe_mask"].zero_()
-        empty = wipe_prior_loss(action, batch)
+        empty = relative_pose_prior_loss(action, batch)
         self.assertEqual(empty.item(), 0.)
         self.assertEqual(torch.autograd.grad(empty, action)[0].count_nonzero().item(), 0)
 
@@ -54,4 +54,4 @@ class WipePriorTest(unittest.TestCase):
             "stable_wipe_mask": torch.ones(2, 1, 1, dtype=torch.bool),
             "action_is_pad": torch.zeros(2, 1, dtype=torch.bool),
         }
-        self.assertEqual(wipe_prior_loss(action, batch).item(), 0.)
+        self.assertEqual(relative_pose_prior_loss(action, batch).item(), 0.)

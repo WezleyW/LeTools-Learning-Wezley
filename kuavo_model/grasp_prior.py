@@ -2,7 +2,6 @@
 
 import torch
 from torch import Tensor
-from torch.nn import functional as F
 
 
 # Joint and TCP origins from biped_s400062.urdf, starting at waist_yaw_link.
@@ -54,59 +53,41 @@ def _arm_fk(joints: Tensor, origins: Tensor) -> tuple[Tensor, Tensor]:
     return position, rotation
 
 
-def right_tcp_in_left(action_rad: Tensor) -> tuple[Tensor, Tensor]:
-    """Return translation and rotation of zarm_r7_end_effector in zarm_l7_end_effector.
+def whole_body_fk(action_rad: Tensor) -> tuple[Tensor, Tensor]:
+    """Return both TCP poses in base_link, shaped [..., 2, 3] and [..., 2, 3, 3].
 
-    The 20-D Kuavo 5W array packs L7, left grip, R7, right grip, and four lower-body joints.
-    Both arms share the same torso transform, which cancels in inverse(T_left) @ T_right.
+    Kuavo 5W: left arm, grip, right arm, grip, knee, leg, waist pitch and yaw.
+    The two grip commands do not move the wrist TCPs.
     """
     if action_rad.shape[-1] != 20:
-        raise ValueError(f"S400062 grasp prior expects a 20-D whole-body action, got {action_rad.shape}.")
+        raise ValueError(f"Expected 20-D S400062 joint commands, got {action_rad.shape}.")
     with torch.autocast(device_type=action_rad.device.type, enabled=False):
-        joints = torch.stack((action_rad[..., :7], action_rad[..., 8:15]), dim=-2)
-        if joints.dtype != torch.float64:
-            joints = joints.float()
-        position, rotation = _arm_fk(joints, joints.new_tensor(_ORIGINS))
-        left_inverse = rotation[..., 0, :, :].transpose(-1, -2)
-        right_offset = position[..., 1, :] - position[..., 0, :]
-        return (left_inverse @ right_offset.unsqueeze(-1)).squeeze(-1), left_inverse @ rotation[..., 1, :, :]
+        q = action_rad if action_rad.dtype == torch.float64 else action_rad.float()
+        arms = torch.stack((q[..., :7], q[..., 8:15]), dim=-2)
+        position, rotation = _arm_fk(arms, q.new_tensor(_ORIGINS))
+        origins = q.new_tensor(_LOWER_ORIGINS)
+        # Compose the shared parent transforms from waist_yaw_link back to base_link.
+        for i in reversed(range(4)):
+            parent = _axis_rotation(q[..., 16 + i], _LOWER_AXES[i]).unsqueeze(-3)
+            position = origins[i] + (parent @ position.unsqueeze(-1)).squeeze(-1)
+            rotation = parent @ rotation
+        return position, rotation
+
+
+def _right_in_left(position: Tensor, rotation: Tensor) -> tuple[Tensor, Tensor]:
+    # Both base-frame poses include the torso; its common transform cancels here.
+    left_inverse = rotation[..., 0, :, :].transpose(-1, -2)
+    offset = position[..., 1, :] - position[..., 0, :]
+    return (left_inverse @ offset.unsqueeze(-1)).squeeze(-1), left_inverse @ rotation[..., 1, :, :]
+
+
+def right_tcp_in_left(action_rad: Tensor) -> tuple[Tensor, Tensor]:
+    with torch.autocast(device_type=action_rad.device.type, enabled=False):
+        return _right_in_left(*whole_body_fk(action_rad))
 
 
 def right_tcp_in_base(action_rad: Tensor) -> Tensor:
-    """Position of zarm_r7_end_effector in base_link for a 20-D Kuavo 5W command."""
-    if action_rad.shape[-1] != 20:
-        raise ValueError(f"S400062 wipe prior expects a 20-D whole-body action, got {action_rad.shape}.")
-    with torch.autocast(device_type=action_rad.device.type, enabled=False):
-        q = action_rad if action_rad.dtype == torch.float64 else action_rad.float()
-        position, _ = _arm_fk(q[..., 8:15], q.new_tensor(_ORIGINS)[:, 1])
-        origins = q.new_tensor(_LOWER_ORIGINS)
-        # Express the point in each parent frame, waist yaw back to the base.
-        for i in reversed(range(4)):
-            rotation = _axis_rotation(q[..., 16 + i], _LOWER_AXES[i])
-            position = origins[i] + (rotation @ position.unsqueeze(-1)).squeeze(-1)
-        return position
-
-
-def wipe_prior_loss(action_rad: Tensor, batch: dict[str, Tensor]) -> Tensor:
-    """Mean squared right TCP distance to n.T @ p = plane_target over real wipe frames."""
-    if action_rad.ndim != 3:
-        raise ValueError(f"Expected physical action chunk [batch, time, 20], got {action_rad.shape}.")
-    frames = action_rad.shape[:2]
-    normal = batch["plane_normal"]
-    target = batch["plane_target"]
-    mask = batch["stable_wipe_mask"]
-    padding = batch["action_is_pad"]
-    # LeRobot may collate shape-(1,) features as scalars. Never squeeze the time axis.
-    if target.shape == (*frames, 1):
-        target = target[..., 0]
-    if mask.shape == (*frames, 1):
-        mask = mask[..., 0]
-    if normal.shape != (*frames, 3) or target.shape != frames or mask.shape != frames or padding.shape != frames:
-        raise ValueError("Wipe plane, mask and padding must match the action horizon.")
-    valid = mask.bool() & ~padding.bool()
-    position = right_tcp_in_base(action_rad)
-    distance = (position * normal.to(position)).sum(dim=-1) - target.to(position)
-    return torch.where(valid, distance, 0.0).square().sum() / valid.sum().clamp_min(1)
+    return whole_body_fk(action_rad)[0][..., 1, :]
 
 
 def _rotation_angle(predicted: Tensor, target: Tensor) -> Tensor:
@@ -120,51 +101,75 @@ def _rotation_angle(predicted: Tensor, target: Tensor) -> Tensor:
     return torch.atan2(torch.linalg.vector_norm(twice_sin_axis, dim=-1), twice_cos)
 
 
-def grasp_prior_loss(
-    action_rad: Tensor,
-    batch: dict[str, Tensor],
-    *,
-    orientation: bool,
-    tangential: bool,
-    axial: bool,
-) -> Tensor:
-    """Mean squared geometric error for real action frames in lift/transfer/lower.
+def _pose_error(position, rotation, target_position, target_rotation):
+    """Squared position norm (m²) plus squared SO(3) angle (rad²) per TCP."""
+    return (position - target_position).square().sum(-1) + _rotation_angle(rotation, target_rotation).square()
 
-    action_rad contains predicted, unnormalized 20-D actions at the same [B, T] offsets
-    as the two references and the four-channel stage mask. Returns an unweighted scalar.
-    """
-    if action_rad.ndim != 3:
-        raise ValueError(f"Expected physical action chunk [batch, time, 20], got {action_rad.shape}.")
-    if not (orientation or tangential or axial):
-        return action_rad.reshape(-1)[:0].sum()
+
+def _masked_mean(error: Tensor, valid: Tensor) -> Tensor:
+    return torch.where(valid, error, 0.0).sum() / valid.sum().clamp_min(1)
+
+
+def absolute_pose_loss(poses: tuple[Tensor, Tensor], target_rad: Tensor, padding: Tensor) -> Tensor:
+    """Mean over both hands and all non-padded command frames, including transitions."""
+    position, rotation = poses
+    if target_rad.shape != (*padding.shape, 20) or position.shape != (*padding.shape, 2, 3):
+        raise ValueError("Both TCP poses, target commands and padding must share the action horizon.")
+    with torch.autocast(device_type=position.device.type, enabled=False):
+        with torch.no_grad():
+            target = whole_body_fk(target_rad.to(position))
+        error = _pose_error(position, rotation, *target).mean(dim=-1)
+        return _masked_mean(error, ~padding.bool())
+
+
+def _wipe_loss(position: Tensor, batch: dict[str, Tensor]) -> Tensor:
+    """TASK3: squared normal distance from the right TCP to the command plane."""
+    frames = position.shape[:2]
+    normal = batch["plane_normal"]
+    target = batch["plane_target"]
+    mask = batch["stable_wipe_mask"]
+    padding = batch["action_is_pad"]
+    if target.shape == (*frames, 1):
+        target = target[..., 0]
+    if mask.shape == (*frames, 1):
+        mask = mask[..., 0]
+    if normal.shape != (*frames, 3) or target.shape != frames or mask.shape != frames or padding.shape != frames:
+        raise ValueError("Wipe plane, mask and padding must match the action horizon.")
+    valid = mask.bool() & ~padding.bool()
+    distance = (position[..., 1, :] * normal.to(position)).sum(-1) - target.to(position)
+    return _masked_mean(distance.square(), valid)
+
+
+def _grasp_loss(position: Tensor, rotation: Tensor, batch: dict[str, Tensor]) -> Tensor:
+    """TASK4: relative translation and orientation during lift, transfer and lower."""
+    frames = position.shape[:2]
     stages = batch["stable_grasp_mask"]
     padding = batch["action_is_pad"]
     target = batch["command_reference_right_in_left"]
-    frames = action_rad.shape[:2]
     if stages.shape != (*frames, 4) or padding.shape != frames or target.shape != (*frames, 4, 4):
         raise ValueError("Grasp supervision stages, padding and command references must match the action horizon.")
-    # Channel 0 (grasp) includes the approach and closing motion, before stable contact.
     valid = stages[..., 1:].bool().any(dim=-1) & ~padding.bool()
-    with torch.autocast(device_type=action_rad.device.type, enabled=False):
-        p_pred, r_pred = right_tcp_in_left(action_rad)
-        target = target.to(p_pred)
-        error = p_pred.new_zeros(frames)
-        if tangential or axial:
-            delta = p_pred - target[..., :3, 3]
-            if tangential and axial:
-                error = delta.square().sum(dim=-1)
-            else:
-                # The measured wrist-to-wrist line approximates the box-side normal in the left TCP frame.
-                measured = batch["reference_right_in_left"]
-                if measured.shape != target.shape:
-                    raise ValueError("Measured grasp references must match the action horizon.")
-                normal = F.normalize(measured[..., :3, 3].to(p_pred), dim=-1)
-                axial_delta = (delta * normal).sum(dim=-1)
-                if axial:
-                    error = axial_delta.square()
-                else:
-                    tangent_delta = delta - axial_delta.unsqueeze(-1) * normal
-                    error = tangent_delta.square().sum(dim=-1)
-        if orientation:
-            error = error + _rotation_angle(r_pred, target[..., :3, :3]).square()
-        return torch.where(valid, error, 0.0).sum() / valid.sum().clamp_min(1)
+    target = target.to(position)
+    error = _pose_error(*_right_in_left(position, rotation), target[..., :3, 3], target[..., :3, :3])
+    return _masked_mean(error, valid)
+
+
+def is_wipe_task(features):
+    """The mask, not the dataset or run name, selects the STAND geometry."""
+    wipe = "stable_wipe_mask" in features
+    if wipe == ("stable_grasp_mask" in features):
+        raise ValueError("Expected exactly one of stable_wipe_mask (TASK3) and stable_grasp_mask (TASK4).")
+    return wipe
+
+
+def task_geometry_loss(poses: tuple[Tensor, Tensor], batch: dict[str, Tensor]) -> Tensor:
+    position, rotation = poses
+    with torch.autocast(device_type=position.device.type, enabled=False):
+        if is_wipe_task(batch):
+            return _wipe_loss(position, batch)
+        return _grasp_loss(position, rotation, batch)
+
+
+def relative_pose_prior_loss(action_rad: Tensor, batch: dict[str, Tensor]) -> Tensor:
+    """Standalone geometry term for callers without a shared FK result."""
+    return task_geometry_loss(whole_body_fk(action_rad), batch)
