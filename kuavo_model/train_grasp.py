@@ -18,6 +18,10 @@ from lerobot.utils.import_utils import register_third_party_plugins
 from kuavo_model.grasp_prior import grasp_prior_loss, wipe_prior_loss
 
 
+# STAND_erase_blackboard blends the correction in and out over 0.4 s per side.
+WIPE_RAMP_S = 0.4
+
+
 @dataclass
 class GraspPriorConfig:
     enabled: bool = False
@@ -68,7 +72,7 @@ class GraspTrainConfig(TrainPipelineConfig):
 
 
 def prior_timestamps(options, meta, offsets):
-    """Use the exact ACT/DP action offsets, including DP's past observation steps."""
+    """Align labels with ACT/DP actions and read episode context for the wipe mask."""
     for key, shape in options.label_shapes.items():
         if key not in meta.features or tuple(meta.features[key]["shape"]) != shape:
             raise ValueError(f"Geometric prior needs dataset feature {key!r} with shape {shape}. Check dataset.root.")
@@ -84,7 +88,30 @@ def prior_timestamps(options, meta, offsets):
         raise ValueError("FK requires the S400062 20-D absolute joint action with left/right arms at 0:7 and 8:15.")
     if isinstance(options, WipePriorConfig) and list(names[16:20]) != [f"wheel_lower_joint_{i}" for i in range(4)]:
         raise ValueError("Wipe FK requires the four Kuavo 5W lower-body joints at action indices 16:20.")
-    return {**offsets, **{k: offsets["action"] for k in options.label_shapes}}
+    times = offsets["action"]
+    windows = {**offsets, **{k: times for k in options.label_shapes}}
+    if isinstance(options, WipePriorConfig):
+        # ACT and DP both use consecutive frames, but DP may start before time zero.
+        margin = round(WIPE_RAMP_S * meta.fps)
+        start = round(times[0] * meta.fps)
+        windows["stable_wipe_mask"] = [
+            i / meta.fps for i in range(start - margin, start + len(times) + margin)
+        ]
+    return windows
+
+
+def wipe_core_mask(mask, padding, horizon):
+    """Keep only frames whose full +/- ramp window is a real, uninterrupted wipe."""
+    if mask.ndim == 3 and mask.shape[-1] == 1:
+        mask = mask[..., 0]
+    if mask.ndim != 2 or mask.shape != padding.shape:
+        raise ValueError("Wipe mask and its padding must have matching batch and time axes.")
+    context = mask.shape[1] - horizon
+    if context < 0 or context % 2:
+        raise ValueError("Wipe mask must have symmetric context around the action chunk.")
+    # LeRobot replicates boundary frames when a query falls outside the episode.
+    real_wipe = mask.bool() & ~padding.bool()
+    return real_wipe.unfold(1, context + 1, 1).all(dim=-1)
 
 
 def clean_diffusion_action(model, noisy, timesteps, prediction):
@@ -171,7 +198,13 @@ def train(cfg: GraspTrainConfig):
             transition = convert(raw)
             # Evaluation during training also calls 'pre' with observation-only batches.
             if "action" in raw:
-                transition[TransitionKey.COMPLEMENTARY_DATA].update({k: raw[k] for k in options.label_shapes})
+                labels = transition[TransitionKey.COMPLEMENTARY_DATA]
+                labels.update({k: raw[k] for k in options.label_shapes})
+                if isinstance(options, WipePriorConfig):
+                    labels["stable_wipe_mask"] = wipe_core_mask(
+                        raw["stable_wipe_mask"], raw["stable_wipe_mask_is_pad"], raw["action"].shape[1]
+                    )
+                    labels["stable_wipe_mask_is_pad"] = raw["action_is_pad"]
             return transition
 
         pre.to_transition = with_labels
