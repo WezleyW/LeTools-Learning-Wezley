@@ -22,13 +22,35 @@ PLANE_FEATURES = {
     PLANE_TARGET: {"dtype": "float32", "shape": (1,), "names": ["target_m"]},
     WIPE_MASK: {"dtype": "bool", "shape": (1,), "names": ["wipe"]},
 }
-FEATURES_BY_KIND = {"none": {}, "grasp": FEATURES, "plane": PLANE_FEATURES}
+POINT_TARGET = "point_target"
+TURN_MASK = "stable_turn_mask"
+LINE_AXIS = "line_axis"
+LINE_TARGET = "line_target"
+INSERT_MASK = "stable_insert_mask"
+POINT_FEATURES = {
+    POINT_TARGET: {"dtype": "float32", "shape": (3,), "names": ["x", "y", "z"]},
+    TURN_MASK: {"dtype": "bool", "shape": (1,), "names": ["turn"]},
+}
+LINE_FEATURES = {
+    LINE_AXIS: {"dtype": "float32", "shape": (3,), "names": ["x", "y", "z"]},
+    LINE_TARGET: {"dtype": "float32", "shape": (3,), "names": ["x", "y", "z"]},
+    INSERT_MASK: {"dtype": "bool", "shape": (1,), "names": ["insert"]},
+}
+FEATURES_BY_KIND = {
+    "none": {}, "grasp": FEATURES, "plane": PLANE_FEATURES,
+    "point": POINT_FEATURES, "line": LINE_FEATURES,
+}
 _TOPIC_TYPES = {
     "/" + REFERENCE: "std_msgs/Float64MultiArray",
     "/" + MASK: "std_msgs/UInt8MultiArray",
     "/" + PLANE_NORMAL: "std_msgs/Float64MultiArray",
     "/" + PLANE_TARGET: "std_msgs/Float64",
     "/" + WIPE_MASK: "std_msgs/Bool",
+    "/" + POINT_TARGET: "std_msgs/Float64MultiArray",
+    "/" + TURN_MASK: "std_msgs/Bool",
+    "/" + LINE_AXIS: "std_msgs/Float64MultiArray",
+    "/" + LINE_TARGET: "std_msgs/Float64MultiArray",
+    "/" + INSERT_MASK: "std_msgs/Bool",
 }
 
 
@@ -60,7 +82,7 @@ def validate_dataset_features(features, kind):
         raise AnnotationError("This dataset also requires a measured reference_right_in_left; "
                               "use a new output directory for these command-only annotations")
     expected = FEATURES_BY_KIND[kind]
-    for name in FEATURES.keys() | PLANE_FEATURES.keys():
+    for name in set().union(*FEATURES_BY_KIND.values()):
         if name not in expected:
             if name in features:
                 raise AnnotationError(f"Cannot append {kind} bags to a dataset with {name!r}")
@@ -84,9 +106,12 @@ def _constant(name, data, path):
                 or not np.allclose(rotation.T @ rotation, np.eye(3), rtol=0., atol=1e-5)
                 or not np.isclose(np.linalg.det(rotation), 1., rtol=0., atol=1e-5)):
             raise AnnotationError(f"{path}: invalid SE(3) command reference")
-    elif name == PLANE_NORMAL:
+    elif name in (PLANE_NORMAL, LINE_AXIS):
         if value.shape != (3,) or not np.isclose(np.linalg.norm(value), 1., rtol=0., atol=1e-5):
-            raise AnnotationError(f"{path}: expected a unit plane_normal in base_link")
+            raise AnnotationError(f"{path}: expected a unit {name} in base_link")
+    elif name in (POINT_TARGET, LINE_TARGET):
+        if value.shape != (3,):
+            raise AnnotationError(f"{path}: expected xyz for {name} in base_link")
     elif name == PLANE_TARGET:
         value = value.reshape(1)
     return value.astype(np.float32)
@@ -106,6 +131,10 @@ class EpisodeAnnotations:
             mask_name, constants = MASK, (REFERENCE,)
         elif WIPE_MASK in features:
             mask_name, constants = WIPE_MASK, (PLANE_NORMAL, PLANE_TARGET)
+        elif TURN_MASK in features:
+            mask_name, constants = TURN_MASK, (POINT_TARGET,)
+        elif INSERT_MASK in features:
+            mask_name, constants = INSERT_MASK, (LINE_AXIS, LINE_TARGET)
         else:
             return None
 
@@ -123,7 +152,7 @@ class EpisodeAnnotations:
                         raise AnnotationError(f"{path}: expected exactly one {name} at or before the first action")
                     values[name] = _constant(name, msg.data, path)
                 elif name == mask_name:
-                    bits = (msg.data,) if name == WIPE_MASK else tuple(msg.data)
+                    bits = tuple(msg.data) if name == MASK else (msg.data,)
                     if len(bits) != features[name]["shape"][0] or any(v not in (0, 1) for v in bits) or sum(bits) > 1:
                         raise AnnotationError(f"{path}: invalid {mask_name} at {ns}")
                     seconds = stamp.to_sec()
@@ -135,6 +164,8 @@ class EpisodeAnnotations:
                     raise AnnotationError(f"{path}: unexpected annotation topic {topic}")
         if len(values) != len(constants) or not arms or arms != mask_times:
             raise AnnotationError(f"{path}: missing reference or {mask_name} does not match arm action receipts")
+        if LINE_AXIS in values and abs(values[LINE_AXIS] @ values[LINE_TARGET]) > 1e-5:
+            raise AnnotationError(f"{path}: line_target must be perpendicular to line_axis")
         return cls(values, mask_name, masks)
 
     def at_action(self, stamp):

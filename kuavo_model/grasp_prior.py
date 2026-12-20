@@ -122,22 +122,56 @@ def absolute_pose_loss(poses: tuple[Tensor, Tensor], target_rad: Tensor, padding
         return _masked_mean(error, ~padding.bool())
 
 
-def _wipe_loss(position: Tensor, batch: dict[str, Tensor]) -> Tensor:
-    """TASK3: squared normal distance from the right TCP to the command plane."""
+def _insertion_tilt(rotation: Tensor, axis: Tensor, commands: Tensor, valid: Tensor) -> Tensor:
+    """Swing angle (rad) of the right TCP's local +Y, independent of axial twist."""
+    # The SVD line has no inherent sign. Repaired core commands encode the sign
+    # chosen from measurements by STAND; use them only to orient the line.
+    with torch.no_grad():
+        reference = whole_body_fk(commands.to(axis))[1][..., 1, :, 1]
+        alignment = (reference * axis).sum(-1)
+        alignment = torch.where(valid, alignment, 0.).sum(dim=1, keepdim=True)
+        target = torch.where(alignment.unsqueeze(-1) < 0, -axis, axis)
+    shaft = rotation[..., 1, :, 1].to(axis)
+    sine = torch.linalg.vector_norm(torch.linalg.cross(shaft, target), dim=-1)
+    cosine = (shaft * target).sum(-1)
+    # A zero-filled padded axis must not trigger atan2(0, 0) in backward.
+    return torch.atan2(sine, torch.where(valid, cosine, 1.))
+
+
+def _right_tcp_loss(position: Tensor, rotation: Tensor, batch: dict[str, Tensor], mask_key: str) -> Tensor:
+    """Single-arm STAND constraints in base_link."""
     frames = position.shape[:2]
-    normal = batch["plane_normal"]
-    target = batch["plane_target"]
-    mask = batch["stable_wipe_mask"]
+    right = position[..., 1, :]
+    mask = batch[mask_key]
     padding = batch["action_is_pad"]
-    if target.shape == (*frames, 1):
-        target = target[..., 0]
     if mask.shape == (*frames, 1):
         mask = mask[..., 0]
-    if normal.shape != (*frames, 3) or target.shape != frames or mask.shape != frames or padding.shape != frames:
-        raise ValueError("Wipe plane, mask and padding must match the action horizon.")
+    if mask.shape != frames or padding.shape != frames:
+        raise ValueError("Position mask and padding must match the action horizon.")
     valid = mask.bool() & ~padding.bool()
-    distance = (position[..., 1, :] * normal.to(position)).sum(-1) - target.to(position)
-    return _masked_mean(distance.square(), valid)
+
+    def vector(key):
+        if batch[key].shape != right.shape:
+            raise ValueError(f"{key} must have one 3-vector per action.")
+        return batch[key].to(position)
+
+    if mask_key == "stable_turn_mask":
+        residual = right - vector("point_target")
+    elif mask_key == "stable_insert_mask":
+        # TASK2: two transverse translations and two tilt DOFs; depth and twist are free.
+        axis = vector("line_axis")
+        delta = right - vector("line_target")
+        residual = delta - (delta * axis).sum(-1, keepdim=True) * axis
+        tilt = _insertion_tilt(rotation, axis, batch["stand_command_rad"], valid)
+        return _masked_mean(residual.square().sum(-1) + tilt.square(), valid)
+    else:
+        target = batch["plane_target"]
+        if target.shape == frames:
+            target = target.unsqueeze(-1)
+        if target.shape != (*frames, 1):
+            raise ValueError("plane_target must have one scalar per action.")
+        residual = (right * vector("plane_normal")).sum(-1, keepdim=True) - target.to(position)
+    return _masked_mean(residual.square().sum(-1), valid)
 
 
 def _grasp_loss(position: Tensor, rotation: Tensor, batch: dict[str, Tensor]) -> Tensor:
@@ -154,20 +188,29 @@ def _grasp_loss(position: Tensor, rotation: Tensor, batch: dict[str, Tensor]) ->
     return _masked_mean(error, valid)
 
 
-def is_wipe_task(features):
+PRIOR_LABELS = {
+    "stable_turn_mask": {"point_target": (3,), "stable_turn_mask": (1,)},
+    "stable_insert_mask": {"line_axis": (3,), "line_target": (3,), "stable_insert_mask": (1,)},
+    "stable_wipe_mask": {"plane_normal": (3,), "plane_target": (1,), "stable_wipe_mask": (1,)},
+    "stable_grasp_mask": {"command_reference_right_in_left": (4, 4), "stable_grasp_mask": (4,)},
+}
+
+
+def prior_mask_key(features):
     """The mask, not the dataset or run name, selects the STAND geometry."""
-    wipe = "stable_wipe_mask" in features
-    if wipe == ("stable_grasp_mask" in features):
-        raise ValueError("Expected exactly one of stable_wipe_mask (TASK3) and stable_grasp_mask (TASK4).")
-    return wipe
+    keys = PRIOR_LABELS.keys() & features.keys()
+    if len(keys) != 1:
+        raise ValueError(f"Expected exactly one STAND mask from {list(PRIOR_LABELS)}, got {sorted(keys)}.")
+    return next(iter(keys))
 
 
 def task_geometry_loss(poses: tuple[Tensor, Tensor], batch: dict[str, Tensor]) -> Tensor:
     position, rotation = poses
     with torch.autocast(device_type=position.device.type, enabled=False):
-        if is_wipe_task(batch):
-            return _wipe_loss(position, batch)
-        return _grasp_loss(position, rotation, batch)
+        key = prior_mask_key(batch)
+        if key == "stable_grasp_mask":
+            return _grasp_loss(position, rotation, batch)
+        return _right_tcp_loss(position, rotation, batch, key)
 
 
 def relative_pose_prior_loss(action_rad: Tensor, batch: dict[str, Tensor]) -> Tensor:

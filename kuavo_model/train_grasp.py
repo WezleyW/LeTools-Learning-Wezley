@@ -18,7 +18,9 @@ from lerobot.scripts import lerobot_train as trainer
 from lerobot.types import TransitionKey
 from lerobot.utils.import_utils import register_third_party_plugins
 
-from kuavo_model.grasp_prior import absolute_pose_loss, is_wipe_task, task_geometry_loss, whole_body_fk
+from kuavo_model.grasp_prior import (
+    PRIOR_LABELS, absolute_pose_loss, prior_mask_key, task_geometry_loss, whole_body_fk,
+)
 
 
 # STAND blends the correction in and out over 0.4 s at each end of a stable segment.
@@ -95,9 +97,7 @@ def migrate_checkpoint_prior(data):
 
 
 def prior_labels(features):
-    if is_wipe_task(features):
-        return {"plane_normal": (3,), "plane_target": (1,), "stable_wipe_mask": (1,)}
-    return {"command_reference_right_in_left": (4, 4), "stable_grasp_mask": (4,)}
+    return PRIOR_LABELS[prior_mask_key(features)]
 
 
 def validate_actions(meta):
@@ -124,7 +124,7 @@ def prior_timestamps(meta, offsets):
             raise ValueError("stable_grasp_mask must use the order grasp, lift, transfer, lower.")
     times = offsets["action"]
     windows = {**offsets, **{k: times for k in labels}}
-    mask = "stable_wipe_mask" if "stable_wipe_mask" in labels else "stable_grasp_mask"
+    mask = prior_mask_key(labels)
     margin = round(RAMP_SECONDS * meta.fps)
     start = round(times[0] * meta.fps)
     windows[mask] = [i / meta.fps for i in range(start - margin, start + len(times) + margin)]
@@ -239,12 +239,12 @@ def train(cfg: GraspTrainConfig):
             if "action" not in raw:  # Observation-only calls during evaluation.
                 return transition
             labels = transition[TransitionKey.COMPLEMENTARY_DATA]
-            if options.absolute_weight > 0:
-                # Keep physical command labels before the preprocessor normalizes action.
+            if options.absolute_weight > 0 or (options.task_geometry_weight > 0 and "stable_insert_mask" in raw):
+                # TASK2 also needs the unnormalized command to orient its unsigned fitted line.
                 labels["stand_command_rad"] = raw["action"]
             if options.task_geometry_weight > 0:
                 labels.update({k: raw[k] for k in prior_labels(raw)})
-                key = "stable_wipe_mask" if "stable_wipe_mask" in raw else "stable_grasp_mask"
+                key = prior_mask_key(raw)
                 labels[key] = stable_core_mask(raw[key], raw[key + "_is_pad"], raw["action"].shape[1])
                 labels[key + "_is_pad"] = raw["action_is_pad"]
             return transition
