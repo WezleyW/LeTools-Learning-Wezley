@@ -1,0 +1,122 @@
+"""One-time calibration of STAND rotation lengths from the training split."""
+
+from dataclasses import dataclass
+import logging
+
+import torch
+from lerobot.configs.types import NormalizationMode
+
+from kuavo_model.grasp_prior import (
+    RAMP_SECONDS, _right_in_left, _rotation_angle, prior_mask_key, stable_core_mask, whole_body_fk,
+)
+
+
+@dataclass(frozen=True)
+class OrientationLengths:
+    """Metres per radian; only applied to losses containing an angle."""
+    absolute: float = 1.0
+    task_geometry: float = 1.0
+
+
+def _core_frames(mask, margin):
+    # Pad each episode separately, just like a chunk at an episode boundary.
+    window = torch.nn.functional.pad(mask.reshape(1, len(mask), -1), (0, 0, margin, margin))
+    padding = torch.zeros(window.shape[:2], dtype=torch.bool)
+    core = stable_core_mask(window, padding, len(mask))[0]
+    return core.any(-1) if core.ndim == 2 else core
+
+
+def _sample_indices(data, margin, mask_key=None):
+    """Equal weight per episode, with 64 evenly spaced samples (repeats for short runs)."""
+    ids = data["episode_index"].flatten()
+    _, counts = torch.unique_consecutive(ids, return_counts=True)
+    samples = []
+    start = 0
+    for count in counts.tolist():
+        frames = torch.arange(start, start + count)
+        if mask_key is not None:
+            frames = frames[_core_frames(data[mask_key][start:start + count], margin)]
+        start += count
+        if len(frames):
+            samples.append(frames[torch.linspace(0, len(frames) - 1, 64, dtype=torch.float64).round().long()])
+    if not samples:
+        raise ValueError(f"No valid calibration frames for {mask_key or 'AW'} after stage trimming.")
+    return torch.cat(samples)
+
+
+def _energies(q, perturbations, key, axis):
+    """Squared position and angle changes for one joint perturbation at a time."""
+    pos, rot = whole_body_fk(q[:, None])
+    shifted_pos, shifted_rot = whole_body_fk(q[:, None] + perturbations)
+    if key == "stable_insert_mask":
+        # Only transverse TCP motion and swing of the peg (right TCP +Y).
+        delta = shifted_pos[..., 1, :] - pos[..., 1, :]
+        delta = delta - (delta * axis).sum(-1, keepdim=True) * axis
+        before, after = rot[..., 1, :, 1], shifted_rot[..., 1, :, 1]
+        angle = torch.atan2(torch.linalg.vector_norm(torch.linalg.cross(before, after), dim=-1),
+                            (before * after).sum(-1))
+    else:
+        if key == "stable_grasp_mask":
+            pos, rot = _right_in_left(pos, rot)
+            shifted_pos, shifted_rot = _right_in_left(shifted_pos, shifted_rot)
+        delta = shifted_pos - pos
+        angle = _rotation_angle(shifted_rot, rot)
+    return torch.stack((delta.square().sum(), angle.square().sum()))
+
+
+def _estimate(data, actions, perturbations, margin, key=None):
+    frames = _sample_indices(data, margin, key)
+    energy = actions.new_zeros(2)
+    for indices in frames.split(256):
+        axis = None
+        if key == "stable_insert_mask":
+            axis = data["line_axis"][indices].double().unsqueeze(1)
+            if not torch.allclose(axis.norm(dim=-1), torch.ones_like(axis[..., 0]), atol=1e-5):
+                raise ValueError("TASK2 calibration requires unit line_axis vectors.")
+        energy += _energies(actions[indices], perturbations, key, axis)
+    # The common frame, hand and perturbation counts cancel in the ratio.
+    if not torch.isfinite(energy).all() or (energy <= 1e-24 * len(frames)).any():
+        raise ValueError(f"Cannot calibrate {key or 'AW'}: degenerate translation or rotation sensitivity.")
+    length = (energy[0] / energy[1]).sqrt().item()
+    label = f"TGW ({key})" if key else "AW"
+    logging.info("STAND %s rotation length = %.6f m/rad (%d samples)", label, length, len(frames))
+    return length
+
+
+@torch.no_grad()
+def calibrate_lengths(dataset, options, mode):
+    """Use the loaded, episode-filtered action table; never decode images or expand chunks."""
+    key = prior_mask_key(dataset.meta.features) if options.task_geometry_weight > 0 else None
+    geometry = key in ("stable_insert_mask", "stable_grasp_mask")
+    if not options.absolute_weight and not geometry:
+        return OrientationLengths()
+    if not hasattr(dataset, "select_columns"):
+        raise ValueError("STAND rotation calibration needs an offline LeRobot dataset (streaming=false).")
+    columns = ["episode_index", "action"]
+    if geometry:
+        columns.append(key)
+        if key == "stable_insert_mask":
+            columns.append("line_axis")
+    data = dataset.select_columns(columns).with_format("torch")[:]
+    q = data["action"].double()
+    if not len(q) or q.shape != (len(q), 20) or not torch.isfinite(q).all():
+        raise ValueError("STAND calibration requires finite 20-D joint commands.")
+    # Same normalized perturbation on each moving joint. Do not let excluded
+    # episodes affect the scale through global dataset statistics.
+    if mode == NormalizationMode.MIN_MAX:
+        scale = (q.amax(0) - q.amin(0)) / 2
+    elif mode == NormalizationMode.MEAN_STD:
+        scale = q.std(dim=0, correction=0)
+    elif mode == NormalizationMode.IDENTITY:
+        scale = (q.amax(0) != q.amin(0)).double()
+    else:
+        raise ValueError(f"Unsupported STAND action normalization: {mode}")
+    scale[[7, 15]] = 0  # grippers do not affect FK
+    perturbations = torch.diag(1e-3 * scale)[scale > 1e-7]
+    if not len(perturbations):
+        raise ValueError("STAND calibration found no varying joints.")
+    margin = round(RAMP_SECONDS * dataset.meta.fps)
+    return OrientationLengths(
+        absolute=_estimate(data, q, perturbations, margin) if options.absolute_weight > 0 else 1.0,
+        task_geometry=_estimate(data, q, perturbations, margin, key) if geometry else 1.0,
+    )

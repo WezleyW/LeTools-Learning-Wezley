@@ -19,12 +19,10 @@ from lerobot.types import TransitionKey
 from lerobot.utils.import_utils import register_third_party_plugins
 
 from kuavo_model.grasp_prior import (
-    PRIOR_LABELS, absolute_pose_loss, prior_mask_key, task_geometry_loss, whole_body_fk,
+    PRIOR_LABELS, RAMP_SECONDS, absolute_pose_loss, prior_mask_key, stable_core_mask,
+    task_geometry_loss, whole_body_fk,
 )
-
-
-# STAND blends the correction in and out over 0.4 s at each end of a stable segment.
-RAMP_SECONDS = 0.4
+from kuavo_model.stand_calibration import OrientationLengths, calibrate_lengths
 
 
 @dataclass
@@ -131,28 +129,6 @@ def prior_timestamps(meta, offsets):
     return windows
 
 
-def stable_core_mask(mask, padding, horizon):
-    """Trim contiguous episode segments, not chunks or individual carry sub-stages."""
-    grasp = mask.ndim == 3 and mask.shape[-1] == 4
-    if grasp:
-        stable = mask[..., 1:].bool().any(-1)  # lift + transfer + lower, not grasp
-    elif mask.ndim == 3 and mask.shape[-1] == 1:
-        stable = mask[..., 0].bool()
-    else:
-        stable = mask.bool()
-    if stable.ndim != 2 or stable.shape != padding.shape:
-        raise ValueError("Stage mask and its padding must have matching batch and time axes.")
-    context = stable.shape[1] - horizon
-    if context < 0 or context % 2:
-        raise ValueError("Stage mask must have symmetric context around the action chunk.")
-    real = stable & ~padding.bool()
-    core = real.unfold(1, context + 1, 1).all(dim=-1)
-    if grasp:
-        start = context // 2
-        return mask[:, start:start + horizon].bool() & core.unsqueeze(-1)
-    return core
-
-
 def clean_diffusion_action(model, noisy, timesteps, prediction):
     """Reconstruct the deployed scheduler's normalized clean sample from this training pass."""
     with torch.autocast(device_type=prediction.device.type, enabled=False):
@@ -168,7 +144,7 @@ def clean_diffusion_action(model, noisy, timesteps, prediction):
         return clean
 
 
-def attach_training_loss(policy, options, unnormalize):
+def attach_training_loss(policy, options, unnormalize, lengths=OrientationLengths()):
     """Reuse the same ACT sample or DP noise draw as the imitation loss."""
     base_forward = policy.forward
     act = policy.config.type == "act"
@@ -189,11 +165,13 @@ def attach_training_loss(policy, options, unnormalize):
         metrics = dict(metrics or {})
         poses = whole_body_fk(unnormalize(actions.float()))
         if options.absolute_weight > 0:
-            absolute = absolute_pose_loss(poses, batch["stand_command_rad"], batch["action_is_pad"])
+            absolute = absolute_pose_loss(
+                poses, batch["stand_command_rad"], batch["action_is_pad"], length=lengths.absolute
+            )
             loss = loss + options.absolute_weight * absolute
             metrics["absolute_pose_loss"] = absolute.detach().item()
         if options.task_geometry_weight > 0:
-            geometry = task_geometry_loss(poses, batch)
+            geometry = task_geometry_loss(poses, batch, length=lengths.task_geometry)
             loss = loss + options.task_geometry_weight * geometry
             metrics["task_geometry_loss" if act else "relative_pose_prior_loss"] = geometry.detach().item()
         return loss, metrics
@@ -214,9 +192,21 @@ def train(cfg: GraspTrainConfig):
         return run(cfg)
 
     resolve = dataset_factory.resolve_delta_timestamps
+    make_dataset = trainer.make_dataset
     make_policy = trainer.make_policy
     make_processors = trainer.make_pre_post_processors
-    normalizer = None
+    dataset = base = None
+
+    def load_dataset(*args, **kwargs):
+        nonlocal dataset
+        dataset = make_dataset(*args, **kwargs)
+        return dataset
+
+    def create_policy(*args, **kwargs):
+        nonlocal base
+        policy = make_policy(*args, **kwargs)
+        base = policy.get_base_model() if hasattr(policy, "get_base_model") else policy
+        return policy
 
     def resolve_windows(policy_cfg, meta):
         offsets = resolve(policy_cfg, meta)
@@ -226,12 +216,19 @@ def train(cfg: GraspTrainConfig):
         return offsets
 
     def prepare_processors(*args, **kwargs):
-        nonlocal normalizer
         pre, post = make_processors(*args, **kwargs)
         normalizer = next(step for step in pre.steps if isinstance(step, NormalizerProcessorStep))
         mode = normalizer.norm_map.get(FeatureType.ACTION, NormalizationMode.IDENTITY)
         if mode != NormalizationMode.IDENTITY and "action" not in normalizer._tensor_stats:
             raise ValueError("Missing action normalization statistics for FK.")
+        # LeRobot builds the dataset and model before the processors and optimizer.
+        # Each rank sees the same unsharded split; never estimate from a minibatch.
+        lengths = calibrate_lengths(dataset, options, mode)
+
+        def unnormalize(action):
+            return normalizer._normalize_action(action, inverse=True)
+
+        attach_training_loss(base, options, unnormalize, lengths)
         convert = pre.to_transition
 
         def with_labels(raw):
@@ -252,17 +249,9 @@ def train(cfg: GraspTrainConfig):
         pre.to_transition = with_labels
         return pre, post
 
-    def unnormalize(action):
-        return normalizer._normalize_action(action, inverse=True)
-
-    def create_policy(*args, **kwargs):
-        policy = make_policy(*args, **kwargs)
-        base = policy.get_base_model() if hasattr(policy, "get_base_model") else policy
-        attach_training_loss(base, options, unnormalize)
-        return policy
-
     with (
         patch.object(dataset_factory, "resolve_delta_timestamps", resolve_windows),
+        patch.object(trainer, "make_dataset", load_dataset),
         patch.object(trainer, "make_pre_post_processors", prepare_processors),
         patch.object(trainer, "make_policy", create_policy),
     ):

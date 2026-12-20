@@ -4,6 +4,31 @@ import torch
 from torch import Tensor
 
 
+RAMP_SECONDS = 0.4  # STAND repair transition at each end of a stable segment.
+
+
+def stable_core_mask(mask, padding, horizon):
+    """Trim contiguous episode segments, not chunks or individual carry sub-stages."""
+    grasp = mask.ndim == 3 and mask.shape[-1] == 4
+    if grasp:
+        stable = mask[..., 1:].bool().any(-1)  # lift + transfer + lower, not grasp
+    elif mask.ndim == 3 and mask.shape[-1] == 1:
+        stable = mask[..., 0].bool()
+    else:
+        stable = mask.bool()
+    if stable.ndim != 2 or stable.shape != padding.shape:
+        raise ValueError("Stage mask and its padding must have matching batch and time axes.")
+    context = stable.shape[1] - horizon
+    if context < 0 or context % 2:
+        raise ValueError("Stage mask must have symmetric context around the action chunk.")
+    real = stable & ~padding.bool()
+    core = real.unfold(1, context + 1, 1).all(dim=-1)
+    if grasp:
+        start = context // 2
+        return mask[:, start:start + horizon].bool() & core.unsqueeze(-1)
+    return core
+
+
 # Joint and TCP origins from biped_s400062.urdf, starting at waist_yaw_link.
 # All origin RPYs are zero. Offsets are ordered [joint or TCP, left/right, xyz].
 _ORIGINS = (
@@ -101,16 +126,16 @@ def _rotation_angle(predicted: Tensor, target: Tensor) -> Tensor:
     return torch.atan2(torch.linalg.vector_norm(twice_sin_axis, dim=-1), twice_cos)
 
 
-def _pose_error(position, rotation, target_position, target_rotation):
-    """Squared position norm (m²) plus squared SO(3) angle (rad²) per TCP."""
-    return (position - target_position).square().sum(-1) + _rotation_angle(rotation, target_rotation).square()
+def _pose_error(position, rotation, target_position, target_rotation, length):
+    """Squared translation plus squared rotation scaled by a length in m/rad."""
+    return (position - target_position).square().sum(-1) + (length * _rotation_angle(rotation, target_rotation)).square()
 
 
 def _masked_mean(error: Tensor, valid: Tensor) -> Tensor:
     return torch.where(valid, error, 0.0).sum() / valid.sum().clamp_min(1)
 
 
-def absolute_pose_loss(poses: tuple[Tensor, Tensor], target_rad: Tensor, padding: Tensor) -> Tensor:
+def absolute_pose_loss(poses: tuple[Tensor, Tensor], target_rad: Tensor, padding: Tensor, *, length=1.0) -> Tensor:
     """Mean over both hands and all non-padded command frames, including transitions."""
     position, rotation = poses
     if target_rad.shape != (*padding.shape, 20) or position.shape != (*padding.shape, 2, 3):
@@ -118,7 +143,7 @@ def absolute_pose_loss(poses: tuple[Tensor, Tensor], target_rad: Tensor, padding
     with torch.autocast(device_type=position.device.type, enabled=False):
         with torch.no_grad():
             target = whole_body_fk(target_rad.to(position))
-        error = _pose_error(position, rotation, *target).mean(dim=-1)
+        error = _pose_error(position, rotation, *target, length).mean(dim=-1)
         return _masked_mean(error, ~padding.bool())
 
 
@@ -138,7 +163,7 @@ def _insertion_tilt(rotation: Tensor, axis: Tensor, commands: Tensor, valid: Ten
     return torch.atan2(sine, torch.where(valid, cosine, 1.))
 
 
-def _right_tcp_loss(position: Tensor, rotation: Tensor, batch: dict[str, Tensor], mask_key: str) -> Tensor:
+def _right_tcp_loss(position: Tensor, rotation: Tensor, batch: dict[str, Tensor], mask_key: str, length: float) -> Tensor:
     """Single-arm STAND constraints in base_link."""
     frames = position.shape[:2]
     right = position[..., 1, :]
@@ -163,7 +188,7 @@ def _right_tcp_loss(position: Tensor, rotation: Tensor, batch: dict[str, Tensor]
         delta = right - vector("line_target")
         residual = delta - (delta * axis).sum(-1, keepdim=True) * axis
         tilt = _insertion_tilt(rotation, axis, batch["stand_command_rad"], valid)
-        return _masked_mean(residual.square().sum(-1) + tilt.square(), valid)
+        return _masked_mean(residual.square().sum(-1) + (length * tilt).square(), valid)
     else:
         target = batch["plane_target"]
         if target.shape == frames:
@@ -174,7 +199,7 @@ def _right_tcp_loss(position: Tensor, rotation: Tensor, batch: dict[str, Tensor]
     return _masked_mean(residual.square().sum(-1), valid)
 
 
-def _grasp_loss(position: Tensor, rotation: Tensor, batch: dict[str, Tensor]) -> Tensor:
+def _grasp_loss(position: Tensor, rotation: Tensor, batch: dict[str, Tensor], length: float) -> Tensor:
     """TASK4: relative translation and orientation during lift, transfer and lower."""
     frames = position.shape[:2]
     stages = batch["stable_grasp_mask"]
@@ -184,7 +209,7 @@ def _grasp_loss(position: Tensor, rotation: Tensor, batch: dict[str, Tensor]) ->
         raise ValueError("Grasp supervision stages, padding and command references must match the action horizon.")
     valid = stages[..., 1:].bool().any(dim=-1) & ~padding.bool()
     target = target.to(position)
-    error = _pose_error(*_right_in_left(position, rotation), target[..., :3, 3], target[..., :3, :3])
+    error = _pose_error(*_right_in_left(position, rotation), target[..., :3, 3], target[..., :3, :3], length)
     return _masked_mean(error, valid)
 
 
@@ -204,15 +229,15 @@ def prior_mask_key(features):
     return next(iter(keys))
 
 
-def task_geometry_loss(poses: tuple[Tensor, Tensor], batch: dict[str, Tensor]) -> Tensor:
+def task_geometry_loss(poses: tuple[Tensor, Tensor], batch: dict[str, Tensor], *, length=1.0) -> Tensor:
     position, rotation = poses
     with torch.autocast(device_type=position.device.type, enabled=False):
         key = prior_mask_key(batch)
         if key == "stable_grasp_mask":
-            return _grasp_loss(position, rotation, batch)
-        return _right_tcp_loss(position, rotation, batch, key)
+            return _grasp_loss(position, rotation, batch, length)
+        return _right_tcp_loss(position, rotation, batch, key, length)
 
 
-def relative_pose_prior_loss(action_rad: Tensor, batch: dict[str, Tensor]) -> Tensor:
+def relative_pose_prior_loss(action_rad: Tensor, batch: dict[str, Tensor], *, length=1.0) -> Tensor:
     """Standalone geometry term for callers without a shared FK result."""
-    return task_geometry_loss(whole_body_fk(action_rad), batch)
+    return task_geometry_loss(whole_body_fk(action_rad), batch, length=length)
