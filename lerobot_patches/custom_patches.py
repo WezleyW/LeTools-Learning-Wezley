@@ -89,15 +89,20 @@ def custom_sample_depth(data, sampled_indices):
     # Convert the list to a numpy array of shape (N, 1, H, W)
     return np.array(sampled_depth_maps)
 
-_REPAIR_MASKS = {"stable_grasp_mask", "stable_wipe_mask"}
-_REPAIR_LABELS = _REPAIR_MASKS | {"command_reference_right_in_left", "plane_normal", "plane_target"}
+_REPAIR_MASKS = {"stable_turn_mask", "stable_insert_mask", "stable_wipe_mask", "stable_grasp_mask"}
+_REPAIR_LABELS = _REPAIR_MASKS | {
+    "point_target",
+    "line_axis", "line_target",
+    "plane_normal", "plane_target",
+    "command_reference_right_in_left",
+}
 
 
 def repair_annotation_stats(key, data):
     if key in _REPAIR_MASKS:
         # Statistics only; the stored feature stays boolean.
         return get_feature_stats(data.astype(np.uint8), axis=0, keepdims=False)
-    # Pose and plane references are constant per episode. Avoid spurious float32 variance.
+    # Geometry references are constant within an episode, not across episodes.
     reference = data[0].astype(np.float64)
     if not np.all(data == reference):
         raise ValueError(f"Expected a constant {key} per episode")
