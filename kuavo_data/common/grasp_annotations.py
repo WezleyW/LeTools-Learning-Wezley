@@ -2,6 +2,7 @@
 
 from contextlib import contextmanager
 from dataclasses import dataclass
+import json
 from pathlib import Path
 
 import numpy as np
@@ -24,11 +25,16 @@ PLANE_FEATURES = {
 }
 POINT_TARGET = "point_target"
 TURN_MASK = "stable_turn_mask"
+SHAFT_AXIS = "shaft_axis"
+SEAT_MASK = "stable_seat_mask"
+STAGE_TOPIC = "/auto_collect/command"
 LINE_AXIS = "line_axis"
 LINE_TARGET = "line_target"
 INSERT_MASK = "stable_insert_mask"
 POINT_FEATURES = {
     POINT_TARGET: {"dtype": "float32", "shape": (3,), "names": ["x", "y", "z"]},
+    SHAFT_AXIS: {"dtype": "float32", "shape": (3,), "names": ["x", "y", "z"]},
+    SEAT_MASK: {"dtype": "bool", "shape": (1,), "names": ["seat"]},
     TURN_MASK: {"dtype": "bool", "shape": (1,), "names": ["turn"]},
 }
 LINE_FEATURES = {
@@ -47,6 +53,8 @@ _TOPIC_TYPES = {
     "/" + PLANE_TARGET: "std_msgs/Float64",
     "/" + WIPE_MASK: "std_msgs/Bool",
     "/" + POINT_TARGET: "std_msgs/Float64MultiArray",
+    "/" + SHAFT_AXIS: "std_msgs/Float64MultiArray",
+    "/" + SEAT_MASK: "std_msgs/Bool",
     "/" + TURN_MASK: "std_msgs/Bool",
     "/" + LINE_AXIS: "std_msgs/Float64MultiArray",
     "/" + LINE_TARGET: "std_msgs/Float64MultiArray",
@@ -69,6 +77,9 @@ def annotation_kind(paths):
             present = set(topics) & _TOPIC_TYPES.keys()
             kind = next((k for k, features in FEATURES_BY_KIND.items()
                          if present == {"/" + key for key in features}), None)
+            if present == {"/" + POINT_TARGET, "/" + TURN_MASK}:
+                # Older repaired TASK1 bags carry the seat stage and axis separately.
+                kind = "point"
             if kind is None or any(topics[name].msg_type != _TOPIC_TYPES[name] for name in present):
                 raise AnnotationError(f"{path}: incomplete, mixed or incorrectly typed repair annotations")
         if expected is not None and expected != kind:
@@ -106,7 +117,7 @@ def _constant(name, data, path):
                 or not np.allclose(rotation.T @ rotation, np.eye(3), rtol=0., atol=1e-5)
                 or not np.isclose(np.linalg.det(rotation), 1., rtol=0., atol=1e-5)):
             raise AnnotationError(f"{path}: invalid SE(3) command reference")
-    elif name in (PLANE_NORMAL, LINE_AXIS):
+    elif name in (PLANE_NORMAL, LINE_AXIS, SHAFT_AXIS):
         if value.shape != (3,) or not np.isclose(np.linalg.norm(value), 1., rtol=0., atol=1e-5):
             raise AnnotationError(f"{path}: expected a unit {name} in base_link")
     elif name in (POINT_TARGET, LINE_TARGET):
@@ -117,63 +128,117 @@ def _constant(name, data, path):
     return value.astype(np.float32)
 
 
+def _legacy_unlock(path, point, arms, stages, turns):
+    """Read the old per-round STAND report and hold the recorded stage at each arm tick."""
+    # Support the repair archive and its flat dataset/rosbag_*/round_NNNN.bag copy.
+    if path.name == "episode_repaired.bag":
+        candidates = [path.with_name("summary.json")]
+    else:
+        root = path.parent.parent.parent / "repaired_results"
+        candidates = root.glob(f"*/success/{path.stem}/summary.json")
+    matches = []
+    for candidate in candidates:
+        if not candidate.is_file():
+            continue
+        try:
+            report = json.loads(candidate.read_text(encoding="utf-8"))
+            target = np.asarray(report.get("target_m"), dtype=np.float32) if isinstance(report, dict) else None
+        except (OSError, TypeError, ValueError) as exc:
+            raise AnnotationError(f"{path}: cannot read TASK1 repair report {candidate}") from exc
+        if target is None:
+            continue
+        if (report.get("task") == "TASK1_unlock" and report.get("status") == "repaired"
+                and report.get("frame") == "base_link"
+                and np.array_equal(target, point)):
+            matches.append(report)
+    if len(matches) != 1:
+        raise AnnotationError(f"{path}: need one matching TASK1 repair summary.json or native shaft_axis and stable_seat_mask")
+    report = matches[0]
+    axis = _constant(SHAFT_AXIS, report.get("shaft_target_base"), path)
+    if not stages or stages[0][0] != arms[0][0]:
+        raise AnnotationError(f"{path}: missing first recorded TASK1 stage")
+    idx = np.searchsorted([ns for ns, _ in stages], [ns for ns, _ in arms], side="right") - 1
+    selected = [stages[i][1] for i in idx]
+    if (selected.count("seat") != report.get("seat_frames")
+            or selected.count("turn") != report.get("stable_frames")
+            or any((stage == "turn") != turns[sec][0] for (_, sec), stage in zip(arms, selected))):
+        raise AnnotationError(f"{path}: recorded stages disagree with TASK1 repair annotations")
+    return axis, {sec: (stage == "seat",) for (_, sec), stage in zip(arms, selected)}
+
+
 @dataclass
 class EpisodeAnnotations:
     constants: dict
-    mask_name: str
-    masks: dict
+    masks: dict[str, dict[float, tuple]]
 
     @classmethod
     def read(cls, path: Path, features=FEATURES):
         from rosbag import Bag
 
-        if MASK in features:
-            mask_name, constants = MASK, (REFERENCE,)
-        elif WIPE_MASK in features:
-            mask_name, constants = WIPE_MASK, (PLANE_NORMAL, PLANE_TARGET)
-        elif TURN_MASK in features:
-            mask_name, constants = TURN_MASK, (POINT_TARGET,)
-        elif INSERT_MASK in features:
-            mask_name, constants = INSERT_MASK, (LINE_AXIS, LINE_TARGET)
-        else:
+        fields = {key for key in features if "/" + key in _TOPIC_TYPES}
+        if not fields:
             return None
-
-        values, masks = {}, {}
-        arms, mask_times = [], []
+        masks = {key: {} for key in fields if features[key]["dtype"] == "bool"}
+        constants = fields - masks.keys()
+        mask_times = {key: [] for key in masks}
+        values, arms, stages = {}, [], []
         with Bag(str(path)) as bag:
-            for topic, msg, stamp in bag.read_messages(topics=[ARM_TOPIC, *_TOPIC_TYPES]):
+            topics = [ARM_TOPIC, *_TOPIC_TYPES]
+            legacy = SEAT_MASK in fields and not bag.get_type_and_topic_info(
+                ["/" + SHAFT_AXIS, "/" + SEAT_MASK]).topics
+            if legacy:
+                topics.append(STAGE_TOPIC)
+            for topic, msg, stamp in bag.read_messages(topics=topics):
                 ns = stamp.to_nsec()
                 if topic == ARM_TOPIC:
-                    arms.append(ns)
+                    arms.append((ns, stamp.to_sec()))
+                    continue
+                if topic == STAGE_TOPIC:
+                    try:
+                        stages.append((ns, json.loads(msg.data)["stage"]))
+                    except (KeyError, TypeError, ValueError) as exc:
+                        raise AnnotationError(f"{path}: invalid TASK1 stage at {ns}") from exc
                     continue
                 name = topic[1:]
                 if name in constants:
-                    if name in values or (arms and ns > arms[0]):
+                    if name in values or (arms and ns > arms[0][0]):
                         raise AnnotationError(f"{path}: expected exactly one {name} at or before the first action")
                     values[name] = _constant(name, msg.data, path)
-                elif name == mask_name:
+                elif name in masks:
                     bits = tuple(msg.data) if name == MASK else (msg.data,)
                     if len(bits) != features[name]["shape"][0] or any(v not in (0, 1) for v in bits) or sum(bits) > 1:
-                        raise AnnotationError(f"{path}: invalid {mask_name} at {ns}")
+                        raise AnnotationError(f"{path}: invalid {name} at {ns}")
                     seconds = stamp.to_sec()
-                    if seconds in masks and bits != masks[seconds]:
-                        raise AnnotationError(f"{path}: conflicting stage masks at {ns}")
-                    mask_times.append(ns)
-                    masks[seconds] = bits
+                    if seconds in masks[name] and bits != masks[name][seconds]:
+                        raise AnnotationError(f"{path}: conflicting {name} at {ns}")
+                    mask_times[name].append(ns)
+                    masks[name][seconds] = bits
                 else:
                     raise AnnotationError(f"{path}: unexpected annotation topic {topic}")
-        if len(values) != len(constants) or not arms or arms != mask_times:
-            raise AnnotationError(f"{path}: missing reference or {mask_name} does not match arm action receipts")
+        ticks = [ns for ns, _ in arms]
+        for key, times in mask_times.items():
+            if legacy and key == SEAT_MASK:
+                continue
+            if not ticks or ticks != times:
+                raise AnnotationError(f"{path}: {key} does not match arm action receipts")
+        if legacy and POINT_TARGET in values:
+            values[SHAFT_AXIS], masks[SEAT_MASK] = _legacy_unlock(
+                Path(path), values[POINT_TARGET], arms, stages, masks[TURN_MASK])
+        if values.keys() != constants:
+            raise AnnotationError(f"{path}: missing reference {constants - values.keys()}")
+        if SEAT_MASK in masks and any(bits[0] and masks[TURN_MASK][sec][0]
+                                      for sec, bits in masks[SEAT_MASK].items()):
+            raise AnnotationError(f"{path}: seat and turn stages overlap")
         if LINE_AXIS in values and abs(values[LINE_AXIS] @ values[LINE_TARGET]) > 1e-5:
             raise AnnotationError(f"{path}: line_target must be perpendicular to line_axis")
-        return cls(values, mask_name, masks)
+        return cls(values, masks)
 
     def at_action(self, stamp):
         try:
-            bits = self.masks[stamp]
+            return {**self.constants, **{name: np.asarray(rows[stamp], dtype=np.bool_)
+                                         for name, rows in self.masks.items()}}
         except KeyError as exc:
-            raise AnnotationError(f"No {self.mask_name} for selected arm action receipt {stamp}") from exc
-        return {**self.constants, self.mask_name: np.asarray(bits, dtype=np.bool_)}
+            raise AnnotationError(f"No stage mask for selected arm action receipt {stamp}") from exc
 
 
 @contextmanager

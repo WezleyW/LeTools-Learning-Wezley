@@ -46,6 +46,6 @@ class GeometryStatsTest(unittest.TestCase):
         np.testing.assert_allclose(stats["std"], frames.std(axis=0), rtol=1e-10)
 
     def test_rejects_varying_geometry_in_one_episode(self):
-        for key in ("point_target", "line_axis", "line_target"):
+        for key in ("point_target", "shaft_axis", "line_axis", "line_target"):
             with self.subTest(key=key), self.assertRaisesRegex(ValueError, key):
                 patches.repair_annotation_stats(key, np.eye(3, dtype=np.float32))
