@@ -7,7 +7,8 @@ import torch
 from lerobot.configs.types import NormalizationMode
 
 from kuavo_model.grasp_prior import (
-    RAMP_SECONDS, _right_in_left, _rotation_angle, prior_mask_key, stable_core_mask, whole_body_fk,
+    RAMP_SECONDS, _key_shaft, _right_in_left, _rotation_angle, prior_mask_key, stable_core_mask,
+    unlock_core_masks, whole_body_fk,
 )
 
 
@@ -44,15 +45,20 @@ def _sample_indices(data, margin, mask_key=None):
     return torch.cat(samples)
 
 
-def _energies(q, perturbations, key, axis):
+def _energies(q, perturbations, key, axis, turn=None):
     """Squared position and angle changes for one joint perturbation at a time."""
     pos, rot = whole_body_fk(q[:, None])
     shifted_pos, shifted_rot = whole_body_fk(q[:, None] + perturbations)
-    if key == "stable_insert_mask":
-        # Only transverse TCP motion and swing of the peg (right TCP +Y).
+    if key in ("stable_insert_mask", "stable_seat_mask"):
+        # Peg/seat permit axial translation. Turning the seated key does not.
         delta = shifted_pos[..., 1, :] - pos[..., 1, :]
-        delta = delta - (delta * axis).sum(-1, keepdim=True) * axis
-        before, after = rot[..., 1, :, 1], shifted_rot[..., 1, :, 1]
+        transverse = delta - (delta * axis).sum(-1, keepdim=True) * axis
+        if key == "stable_seat_mask":
+            delta = torch.where(turn[:, None, None], delta, transverse)
+            before, after = _key_shaft(rot), _key_shaft(shifted_rot)
+        else:
+            delta = transverse
+            before, after = rot[..., 1, :, 1], shifted_rot[..., 1, :, 1]
         angle = torch.atan2(torch.linalg.vector_norm(torch.linalg.cross(before, after), dim=-1),
                             (before * after).sum(-1))
     else:
@@ -69,11 +75,15 @@ def _estimate(data, actions, perturbations, margin, key=None):
     energy = actions.new_zeros(2)
     for indices in frames.split(256):
         axis = None
-        if key == "stable_insert_mask":
-            axis = data["line_axis"][indices].double().unsqueeze(1)
+        turn = None
+        if key in ("stable_insert_mask", "stable_seat_mask"):
+            name = "shaft_axis" if key == "stable_seat_mask" else "line_axis"
+            axis = data[name][indices].double().unsqueeze(1)
             if not torch.allclose(axis.norm(dim=-1), torch.ones_like(axis[..., 0]), atol=1e-5):
-                raise ValueError("TASK2 calibration requires unit line_axis vectors.")
-        energy += _energies(actions[indices], perturbations, key, axis)
+                raise ValueError(f"STAND calibration requires unit {name} vectors.")
+            if key == "stable_seat_mask":
+                turn = data["stable_turn_mask"][indices]
+        energy += _energies(actions[indices], perturbations, key, axis, turn)
     # The common frame, hand and perturbation counts cancel in the ratio.
     if not torch.isfinite(energy).all() or (energy <= 1e-24 * len(frames)).any():
         raise ValueError(f"Cannot calibrate {key or 'AW'}: degenerate translation or rotation sensitivity.")
@@ -87,7 +97,7 @@ def _estimate(data, actions, perturbations, margin, key=None):
 def calibrate_lengths(dataset, options, mode):
     """Use the loaded, episode-filtered action table; never decode images or expand chunks."""
     key = prior_mask_key(dataset.meta.features) if options.task_geometry_weight > 0 else None
-    geometry = key in ("stable_insert_mask", "stable_grasp_mask")
+    geometry = key in ("stable_insert_mask", "stable_seat_mask", "stable_grasp_mask")
     if not options.absolute_weight and not geometry:
         return OrientationLengths()
     if not hasattr(dataset, "select_columns"):
@@ -97,6 +107,8 @@ def calibrate_lengths(dataset, options, mode):
         columns.append(key)
         if key == "stable_insert_mask":
             columns.append("line_axis")
+        if key == "stable_seat_mask":
+            columns.extend(("shaft_axis", "stable_turn_mask"))
     data = dataset.select_columns(columns).with_format("torch")[:]
     q = data["action"].double()
     if not len(q) or q.shape != (len(q), 20) or not torch.isfinite(q).all():
@@ -116,6 +128,21 @@ def calibrate_lengths(dataset, options, mode):
     if not len(perturbations):
         raise ValueError("STAND calibration found no varying joints.")
     margin = round(RAMP_SECONDS * dataset.meta.fps)
+    if key == "stable_seat_mask":
+        # Match the two training windows without leaking across episode boundaries.
+        seat = data[key].bool().flatten()
+        turn = data["stable_turn_mask"].bool().flatten()
+        if (seat & turn).any():
+            raise ValueError("TASK1 seat and turn masks cannot overlap.")
+        _, counts = torch.unique_consecutive(data["episode_index"].flatten(), return_counts=True)
+        windows = []
+        for s, t in zip(seat.split(counts.tolist()), turn.split(counts.tolist())):
+            pair = torch.nn.functional.pad(torch.stack((s, t)), (margin, margin))
+            windows.append(unlock_core_masks(pair[:1], pair[1:], torch.zeros_like(pair[:1]), len(s)))
+        core4, core5 = (torch.cat(rows, dim=1).flatten() for rows in zip(*windows))
+        data[key] = core4 | core5
+        data["stable_turn_mask"] = core5
+        margin = 0  # The two masks above are already trimmed.
     return OrientationLengths(
         absolute=_estimate(data, q, perturbations, margin) if options.absolute_weight > 0 else 1.0,
         task_geometry=_estimate(data, q, perturbations, margin, key) if geometry else 1.0,

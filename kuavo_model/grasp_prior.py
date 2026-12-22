@@ -5,6 +5,9 @@ from torch import Tensor
 
 
 RAMP_SECONDS = 0.4  # STAND repair transition at each end of a stable segment.
+# TASK1 oak_door_key_v12: key +X expressed in zarm_r7_end_effector.
+# Same mount[:, 0] as unlock_scene.DOOR_GRASPS, not TASK2's local +Y.
+KEY_AXIS_IN_TCP = (0.2760184766280025, 0.8487834869408484, -0.4509771533642154)
 
 
 def stable_core_mask(mask, padding, horizon):
@@ -27,6 +30,15 @@ def stable_core_mask(mask, padding, horizon):
         start = context // 2
         return mask[:, start:start + horizon].bool() & core.unsqueeze(-1)
     return core
+
+
+def unlock_core_masks(seat, turn, padding, horizon):
+    """Effective 4- and 5-DoF windows; only the axial constraint ramps in at turn."""
+    if seat.shape != turn.shape:
+        raise ValueError("TASK1 needs aligned seat and turn masks.")
+    active = stable_core_mask(seat.bool() | turn.bool(), padding, horizon)
+    axial = stable_core_mask(turn, padding, horizon)
+    return active & ~axial, axial
 
 
 # Joint and TCP origins from biped_s400062.urdf, starting at waist_yaw_link.
@@ -147,6 +159,18 @@ def absolute_pose_loss(poses: tuple[Tensor, Tensor], target_rad: Tensor, padding
         return _masked_mean(error, ~padding.bool())
 
 
+def _key_shaft(rotation: Tensor) -> Tensor:
+    """Directed shaft in base_link, invariant to spinning the key about itself."""
+    return rotation[..., 1, :, :] @ rotation.new_tensor(KEY_AXIS_IN_TCP)
+
+
+def _shaft_angle(shaft: Tensor, target: Tensor, valid: Tensor) -> Tensor:
+    sine = torch.linalg.vector_norm(torch.linalg.cross(shaft, target), dim=-1)
+    cosine = (shaft * target).sum(-1)
+    # A zero-filled padded axis must not trigger atan2(0, 0) in backward.
+    return torch.atan2(sine, torch.where(valid, cosine, 1.))
+
+
 def _insertion_tilt(rotation: Tensor, axis: Tensor, commands: Tensor, valid: Tensor) -> Tensor:
     """Swing angle (rad) of the right TCP's local +Y, independent of axial twist."""
     # The SVD line has no inherent sign. Repaired core commands encode the sign
@@ -157,30 +181,41 @@ def _insertion_tilt(rotation: Tensor, axis: Tensor, commands: Tensor, valid: Ten
         alignment = torch.where(valid, alignment, 0.).sum(dim=1, keepdim=True)
         target = torch.where(alignment.unsqueeze(-1) < 0, -axis, axis)
     shaft = rotation[..., 1, :, 1].to(axis)
-    sine = torch.linalg.vector_norm(torch.linalg.cross(shaft, target), dim=-1)
-    cosine = (shaft * target).sum(-1)
-    # A zero-filled padded axis must not trigger atan2(0, 0) in backward.
-    return torch.atan2(sine, torch.where(valid, cosine, 1.))
+    return _shaft_angle(shaft, target, valid)
 
 
 def _right_tcp_loss(position: Tensor, rotation: Tensor, batch: dict[str, Tensor], mask_key: str, length: float) -> Tensor:
     """Single-arm STAND constraints in base_link."""
     frames = position.shape[:2]
     right = position[..., 1, :]
-    mask = batch[mask_key]
     padding = batch["action_is_pad"]
-    if mask.shape == (*frames, 1):
-        mask = mask[..., 0]
-    if mask.shape != frames or padding.shape != frames:
-        raise ValueError("Position mask and padding must match the action horizon.")
-    valid = mask.bool() & ~padding.bool()
+
+    def phase(key):
+        mask = batch[key]
+        if mask.shape == (*frames, 1):
+            mask = mask[..., 0]
+        if mask.shape != frames or padding.shape != frames:
+            raise ValueError("Position mask and padding must match the action horizon.")
+        return mask.bool() & ~padding.bool()
 
     def vector(key):
         if batch[key].shape != right.shape:
             raise ValueError(f"{key} must have one 3-vector per action.")
         return batch[key].to(position)
 
-    if mask_key == "stable_turn_mask":
+    valid = phase(mask_key)
+    if mask_key == "stable_seat_mask":
+        # TASK1: the feed line passes through the turn anchor. Only turn locks depth.
+        turn = phase("stable_turn_mask")
+        valid = valid | turn
+        axis = vector("shaft_axis")
+        delta = right - vector("point_target")
+        lateral = delta - (delta * axis).sum(-1, keepdim=True) * axis
+        residual = torch.where(turn.unsqueeze(-1), delta, lateral)
+        tilt = _shaft_angle(_key_shaft(rotation).to(axis), axis, valid)
+        return _masked_mean(residual.square().sum(-1) + (length * tilt).square(), valid)
+    elif mask_key == "stable_turn_mask":
+        # Legacy TASK1 exports have no shaft direction or insertion labels.
         residual = right - vector("point_target")
     elif mask_key == "stable_insert_mask":
         # TASK2: two transverse translations and two tilt DOFs; depth and twist are free.
@@ -214,6 +249,8 @@ def _grasp_loss(position: Tensor, rotation: Tensor, batch: dict[str, Tensor], le
 
 
 PRIOR_LABELS = {
+    "stable_seat_mask": {"point_target": (3,), "shaft_axis": (3,),
+                         "stable_seat_mask": (1,), "stable_turn_mask": (1,)},
     "stable_turn_mask": {"point_target": (3,), "stable_turn_mask": (1,)},
     "stable_insert_mask": {"line_axis": (3,), "line_target": (3,), "stable_insert_mask": (1,)},
     "stable_wipe_mask": {"plane_normal": (3,), "plane_target": (1,), "stable_wipe_mask": (1,)},
@@ -224,6 +261,10 @@ PRIOR_LABELS = {
 def prior_mask_key(features):
     """The mask, not the dataset or run name, selects the STAND geometry."""
     keys = PRIOR_LABELS.keys() & features.keys()
+    if "stable_seat_mask" in keys or "shaft_axis" in features:
+        if not PRIOR_LABELS["stable_seat_mask"].keys() <= features.keys():
+            raise ValueError("TASK1 needs point_target, shaft_axis, stable_seat_mask and stable_turn_mask together.")
+        keys.remove("stable_turn_mask")  # Both phases belong to the same TASK1 prior.
     if len(keys) != 1:
         raise ValueError(f"Expected exactly one STAND mask from {list(PRIOR_LABELS)}, got {sorted(keys)}.")
     return next(iter(keys))

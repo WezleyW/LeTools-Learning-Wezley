@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 from functools import wraps
 import json
+import logging
 import math
 import tempfile
 from pathlib import Path
@@ -20,7 +21,7 @@ from lerobot.utils.import_utils import register_third_party_plugins
 
 from kuavo_model.grasp_prior import (
     PRIOR_LABELS, RAMP_SECONDS, absolute_pose_loss, prior_mask_key, stable_core_mask,
-    task_geometry_loss, whole_body_fk,
+    task_geometry_loss, unlock_core_masks, whole_body_fk,
 )
 from kuavo_model.stand_calibration import OrientationLengths, calibrate_lengths
 
@@ -111,7 +112,7 @@ def validate_actions(meta):
 
 
 def prior_timestamps(meta, offsets):
-    """Fetch extra context only for the mask, never for action/pose labels."""
+    """Fetch episode context only for stage masks, never for action/pose labels."""
     validate_actions(meta)
     labels = prior_labels(meta.features)
     for key, shape in labels.items():
@@ -122,10 +123,13 @@ def prior_timestamps(meta, offsets):
             raise ValueError("stable_grasp_mask must use the order grasp, lift, transfer, lower.")
     times = offsets["action"]
     windows = {**offsets, **{k: times for k in labels}}
-    mask = prior_mask_key(labels)
+    if prior_mask_key(labels) == "stable_turn_mask":
+        logging.warning("Legacy TASK1 labels: turn position only. Reconvert with shaft_axis and stable_seat_mask for 4/5-DoF TGW.")
     margin = round(RAMP_SECONDS * meta.fps)
     start = round(times[0] * meta.fps)
-    windows[mask] = [i / meta.fps for i in range(start - margin, start + len(times) + margin)]
+    for key in labels:
+        if key.endswith("_mask"):
+            windows[key] = [i / meta.fps for i in range(start - margin, start + len(times) + margin)]
     return windows
 
 
@@ -242,7 +246,15 @@ def train(cfg: GraspTrainConfig):
             if options.task_geometry_weight > 0:
                 labels.update({k: raw[k] for k in prior_labels(raw)})
                 key = prior_mask_key(raw)
-                labels[key] = stable_core_mask(raw[key], raw[key + "_is_pad"], raw["action"].shape[1])
+                horizon = raw["action"].shape[1]
+                if key == "stable_seat_mask":
+                    pad = raw["stable_seat_mask_is_pad"] | raw["stable_turn_mask_is_pad"]
+                    labels[key], labels["stable_turn_mask"] = unlock_core_masks(
+                        raw[key], raw["stable_turn_mask"], pad, horizon
+                    )
+                    labels["stable_turn_mask_is_pad"] = raw["action_is_pad"]
+                else:
+                    labels[key] = stable_core_mask(raw[key], raw[key + "_is_pad"], horizon)
                 labels[key + "_is_pad"] = raw["action_is_pad"]
             return transition
 

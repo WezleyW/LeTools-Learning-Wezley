@@ -5,11 +5,73 @@ import unittest
 
 import torch
 
-from kuavo_model.grasp_prior import relative_pose_prior_loss, right_tcp_in_base, task_geometry_loss, whole_body_fk
+from kuavo_model.grasp_prior import (
+    relative_pose_prior_loss, right_tcp_in_base, task_geometry_loss, unlock_core_masks, whole_body_fk,
+)
 from kuavo_model.train_grasp import prior_labels, prior_timestamps, stable_core_mask
 
 
 class InsertionPriorTest(unittest.TestCase):
+    def test_key_depth_and_twist_are_free_only_as_intended(self):
+        # Real oak_door_key_v12 mount[:, 0]. Identity TCP rotation gives this oblique shaft.
+        axis = torch.tensor([.2760184766280025, .8487834869408484, -.4509771533642154], dtype=torch.float64)
+        side = torch.linalg.cross(axis, axis.new_tensor([0., 0., 1.]))
+        side = side / side.norm()
+        anchor = axis.new_tensor([.71, -.34, 1.28])
+        # Two seat frames, two turn frames, one approach and one padded turn.
+        depth = axis.new_tensor([.03, -.02, .03, .0, .7, .8], requires_grad=True)
+        lateral = axis.new_tensor([.01, .0, -.01, .0, .4, .5], requires_grad=True)
+        swing = axis.new_tensor([.1, .0, -.2, .0, .9, .8], requires_grad=True)
+        twist = torch.linspace(.1, 2.1, 6, dtype=axis.dtype, requires_grad=True)
+
+        def rotate(unit, angles):
+            # Rotation about a fixed unit axis by Rodrigues' formula.
+            cross = torch.linalg.cross(unit.expand(3, 3), torch.eye(3, dtype=unit.dtype)).T
+            a = angles[:, None, None]
+            return torch.eye(3, dtype=unit.dtype) + a.sin() * cross + (1. - a.cos()) * (cross @ cross)
+
+        right = anchor + depth[:, None] * axis + lateral[:, None] * side
+        rot = rotate(side, swing) @ rotate(axis, twist)
+        poses = (right[None, :, None].expand(1, 6, 2, 3), rot[None, :, None].expand(1, 6, 2, 3, 3))
+        batch = {
+            "point_target": anchor.expand(1, 6, 3), "shaft_axis": axis.expand(1, 6, 3),
+            "stable_seat_mask": torch.tensor([[1, 1, 0, 0, 0, 0]]),
+            "stable_turn_mask": torch.tensor([[0, 0, 1, 1, 0, 1]]),
+            "action_is_pad": torch.tensor([[0, 0, 0, 0, 0, 1]]),
+        }
+        loss = task_geometry_loss(poses, batch, length=.25)
+        self.assertAlmostEqual(loss.item(), (2 * .01**2 + .03**2 + .25**2 * (.1**2 + .2**2)) / 4)
+        grad = torch.autograd.grad(loss, (depth, lateral, swing, twist))
+        torch.testing.assert_close(grad[0], axis.new_tensor([0., 0., .015, 0., 0., 0.]))
+        torch.testing.assert_close(grad[1], axis.new_tensor([.005, 0., -.005, 0., 0., 0.]))
+        torch.testing.assert_close(grad[2], .25**2 * axis.new_tensor([.05, 0., -.1, 0., 0., 0.]))
+        torch.testing.assert_close(grad[3], torch.zeros_like(twist))
+
+    def test_key_windows_share_transverse_constraints_at_transition(self):
+        names = [f"zarm_{side}{i}_link" if i < 8 else "grip"
+                 for side in ("l", "r") for i in range(1, 9)]
+        names += [f"wheel_lower_joint_{i}" for i in range(4)]
+        meta = SimpleNamespace(fps=30, features={
+            "action": {"shape": (20,), "names": names}, "point_target": {"shape": (3,)},
+            "shaft_axis": {"shape": (3,)}, "stable_seat_mask": {"shape": (1,)},
+            "stable_turn_mask": {"shape": (1,)},
+        })
+        for start, size in [(0, 60), (-1, 16)]:
+            times = [i / 30 for i in range(start, start + size)]
+            windows = prior_timestamps(meta, {"action": times})
+            self.assertEqual(windows["shaft_axis"], times)
+            self.assertEqual(windows["stable_turn_mask"], windows["stable_seat_mask"])
+            offsets = torch.tensor([round(t * 30) for t in windows["stable_seat_mask"]])
+            frames = torch.arange(345)[:, None] + offsets
+            pad = (frames < 0) | (frames >= 345)
+            four, five = unlock_core_masks((frames >= 150) & (frames < 195), frames >= 195, pad, size)
+            center = frames[:, 12:-12]
+            torch.testing.assert_close(four, (center >= 162) & (center < 207))
+            torch.testing.assert_close(five, (center >= 207) & (center < 333))
+        del meta.features["shaft_axis"]
+        with self.assertRaisesRegex(ValueError, "shaft_axis"):
+            prior_timestamps(meta, {"action": times})
+
     def test_turn_only_penalizes_the_right_position(self):
         q = torch.zeros(1, 4, 20, dtype=torch.float64, requires_grad=True)
         target = right_tcp_in_base(q.detach()) + q.new_tensor([.01, -.02, .03])

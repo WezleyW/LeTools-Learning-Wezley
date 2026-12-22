@@ -66,6 +66,26 @@ class CalibrationTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "degenerate"):
             measure(axis)
 
+    def test_unlock_calibration_counts_axial_motion_only_in_turn_core(self):
+        q = commands()
+        t = torch.arange(len(q)) % 50
+        axis = torch.tensor([1., 0., 0.]).expand(len(q), 3)
+        def measure(seat, turn):
+            ds = dataset(q, point_target=torch.zeros_like(axis), stable_seat_mask=seat,
+                         stable_turn_mask=turn, shaft_axis=axis)
+            return calibrate_lengths(ds, StandExtraLossConfig(0., .1),
+                                     NormalizationMode.MEAN_STD).task_geometry
+
+        # Same samples for all cases. Only the number of depth-constrained frames changes.
+        seat_only = measure(t >= 0, t < 0)
+        both = measure(t < 15, t >= 15)
+        turn_only = measure(t < 0, t >= 0)
+        self.assertGreater(seat_only, 0.)
+        self.assertLess(seat_only, both)
+        self.assertLess(both, turn_only)
+        with self.assertRaisesRegex(ValueError, "overlap"):
+            measure(t <= 15, t >= 15)
+
     def test_grasp_trims_episodes_and_excludes_grasp_stage(self):
         q = commands()
         stages = torch.zeros(len(q), 4, dtype=torch.bool)

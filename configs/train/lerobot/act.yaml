@@ -26,7 +26,8 @@ policy:
   temporal_ensemble_coeff: null  # 推理时的时间集成参数。
 
 # STAND：全身 FK（含腰部），权重为 0 时跳过对应项，两项均为 0 时仅训练原始 ACT。
-# 任务几何项需带 STAND 标签，每个连续阶段首尾各排除 0.4 秒（30 Hz 下各 12 帧）。
+# 任务几何项需带 STAND 标签，每个连续交互区间首尾各排除 0.4 秒（30 Hz 下各 12 帧）。
+# TASK1：插入约束横向位置和钥匙倾角；转动 0.4 秒后再约束轴向位置，始终保留绕轴转动。
 # TASK3：擦拭时的右手平面法向距离。TASK4：合并抬升、前送、下放，约束右手相对左手位姿。
 STAND_extra_loss:
   absolute_weight: 0.1       # 全部有效帧，双手在 base_link 下的 6D 指令位姿，对齐数据集 action。
