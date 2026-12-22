@@ -124,7 +124,8 @@ def prior_timestamps(meta, offsets):
     times = offsets["action"]
     windows = {**offsets, **{k: times for k in labels}}
     if prior_mask_key(labels) == "stable_turn_mask":
-        logging.warning("Legacy TASK1 labels: turn position only. Reconvert with shaft_axis and stable_seat_mask for 4/5-DoF TGW.")
+        logging.warning("Legacy TASK1 labels: turn position only. Reconvert with shaft_axis, shaft_axis_tcp "
+                        "and stable_seat_mask for 4/5-DoF TGW.")
     margin = round(RAMP_SECONDS * meta.fps)
     start = round(times[0] * meta.fps)
     for key in labels:

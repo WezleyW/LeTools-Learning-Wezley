@@ -41,26 +41,44 @@ class TestAnnotations(unittest.TestCase):
         self.extra += [row("stable_seat_mask", i, i in (1, 2)) for i in range(4)]
 
     def test_native_and_legacy_point_agree(self):
-        direct = read(self.base + self.extra)
+        tcp = [.6, .8, 0.]
+        direct = read(self.base + self.extra + [row("shaft_axis_tcp", 0, tcp)])
         old = self.base + [row("auto_collect/command", i, json.dumps({"stage": phase}))
                            for i, phase in [(0, "approach"), (1, "seat"), (3, "turn")]]
         report = {"task": "TASK1_unlock", "status": "repaired", "frame": "base_link",
                   "target_m": [0.5, 0.25, 1.], "shaft_target_base": [-1, 0, 0],
-                  "seat_frames": 2, "stable_frames": 1}
+                  "shaft_axis_tcp": tcp, "seat_frames": 2, "stable_frames": 1}
         with patch.object(Path, "is_file", return_value=True), patch.object(
                 Path, "read_text", return_value=json.dumps(report)):
             legacy = read(old)
+            four_fields = read(self.base + self.extra)
         for i in range(4):
             frame = direct.at_action(i / 1000.)
             np.testing.assert_array_equal(frame["shaft_axis"], [-1, 0, 0])
+            np.testing.assert_allclose(frame["shaft_axis_tcp"], tcp)
             np.testing.assert_array_equal(frame["stable_seat_mask"], [i in (1, 2)])
             np.testing.assert_array_equal(frame["stable_turn_mask"], [i == 3])
             for k, v in legacy.at_action(i / 1000.).items():
                 np.testing.assert_array_equal(frame[k], v)
+                np.testing.assert_array_equal(four_fields.at_action(i / 1000.)[k], v)
         with patch.object(Path, "is_file", return_value=True), patch.object(
                 Path, "read_text", return_value=json.dumps(dict(report, target_m=[0., 0., 0.]))):
             with self.assertRaises(ann.AnnotationError):
                 read(old)
+
+    def test_reject_wrong_report_or_invalid_local_axis(self):
+        report = {"task": "TASK1_unlock", "status": "repaired", "frame": "base_link",
+                  "target_m": [0.5, 0.25, 1.], "shaft_target_base": [-1, 0, 0],
+                  "shaft_axis_tcp": [0, 1, 0], "seat_frames": 2, "stable_frames": 1}
+        for change in ({"shaft_target_base": [1, 0, 0]}, {"seat_frames": 1}, {"stable_frames": 2},
+                       {"round": "success/round_0001"}, {"shaft_axis_tcp": None},
+                       {"shaft_axis_tcp": [0, 0, 0]}, {"shaft_axis_tcp": "not a vector"}):
+            with self.subTest(change=change), patch.object(Path, "is_file", return_value=True), patch.object(
+                    Path, "read_text", return_value=json.dumps({**report, **change})):
+                with self.assertRaises(ann.AnnotationError):
+                    read(self.base + self.extra)
+        with self.assertRaises(ann.AnnotationError):
+            read(self.base + self.extra + [row("shaft_axis_tcp", 0, [0, 0, 0])])
 
     def test_no_partial_conflicting_or_misaligned_labels(self):
         with self.assertRaises(ann.AnnotationError):
@@ -70,6 +88,24 @@ class TestAnnotations(unittest.TestCase):
                       [row("shaft_axis", 0, [0, 0, 0])] + self.extra[1:]):
             with self.assertRaises(ann.AnnotationError):
                 read(self.base + extra)
+
+    def test_flat_bag_requires_unique_repair_report(self):
+        path = Path("/task/dataset/rosbag_TASK1_unlock_repaired_STAND/round_0000.bag")
+        point = np.array([.5, .25, 1.], dtype=np.float32)
+        axis = np.array([-1., 0., 0.], dtype=np.float32)
+        report = dict(task="TASK1_unlock", status="repaired", frame="base_link",
+                      round="success/round_0000", target_m=point.tolist(), shaft_target_base=axis.tolist(),
+                      seat_frames=2, stable_frames=1, shaft_axis_tcp=[.6, .8, 0.])
+        reports = [Path(f"/task/repaired_results/{batch}/success/round_0000/summary.json")
+                   for batch in ("first", "second")]
+        for count in (0, 1, 2):
+            with patch.object(Path, "glob", return_value=reports[:count]), patch.object(
+                    Path, "is_file", return_value=True), patch.object(Path, "read_text", return_value=json.dumps(report)):
+                if count == 1:
+                    self.assertEqual(ann._unlock_report(path, point, axis, 2, 1), report)
+                else:
+                    with self.assertRaises(ann.AnnotationError):
+                        ann._unlock_report(path, point, axis, 2, 1)
 
     def test_plane_annotations_match_receipt(self):
         ep = read([row("plane_normal", 0, [1, 0, 0]), row("plane_target", 0, .5),

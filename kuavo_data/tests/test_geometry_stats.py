@@ -1,11 +1,18 @@
 import runpy
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 
-from lerobot_patches import custom_patches as patches
+from lerobot.configs import types as config_types
+from lerobot.datasets import utils as dataset_utils
 from lerobot.datasets.compute_stats import aggregate_feature_stats
+
+# Conversion runs in its own process. Keep its feature type overrides out
+# of ACT tests that share this interpreter and compare enum members by identity.
+with patch.dict(vars(config_types)), patch.dict(vars(dataset_utils)):
+    from lerobot_patches import custom_patches as patches
 
 # Load the schemas without importing kuavo_data.common's ROS dependencies.
 FEATURES_BY_KIND = runpy.run_path(str(Path(__file__).parents[1] / "common/grasp_annotations.py"))["FEATURES_BY_KIND"]
@@ -46,6 +53,6 @@ class GeometryStatsTest(unittest.TestCase):
         np.testing.assert_allclose(stats["std"], frames.std(axis=0), rtol=1e-10)
 
     def test_rejects_varying_geometry_in_one_episode(self):
-        for key in ("point_target", "shaft_axis", "line_axis", "line_target"):
+        for key in ("point_target", "shaft_axis", "shaft_axis_tcp", "line_axis", "line_target"):
             with self.subTest(key=key), self.assertRaisesRegex(ValueError, key):
                 patches.repair_annotation_stats(key, np.eye(3, dtype=np.float32))

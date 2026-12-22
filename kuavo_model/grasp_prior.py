@@ -5,9 +5,6 @@ from torch import Tensor
 
 
 RAMP_SECONDS = 0.4  # STAND repair transition at each end of a stable segment.
-# TASK1 oak_door_key_v12: key +X expressed in zarm_r7_end_effector.
-# Same mount[:, 0] as unlock_scene.DOOR_GRASPS, not TASK2's local +Y.
-KEY_AXIS_IN_TCP = (0.2760184766280025, 0.8487834869408484, -0.4509771533642154)
 
 
 def stable_core_mask(mask, padding, horizon):
@@ -159,9 +156,9 @@ def absolute_pose_loss(poses: tuple[Tensor, Tensor], target_rad: Tensor, padding
         return _masked_mean(error, ~padding.bool())
 
 
-def _key_shaft(rotation: Tensor) -> Tensor:
-    """Directed shaft in base_link, invariant to spinning the key about itself."""
-    return rotation[..., 1, :, :] @ rotation.new_tensor(KEY_AXIS_IN_TCP)
+def _key_shaft(rotation: Tensor, axis_tcp: Tensor) -> Tensor:
+    """Rotate each episode's measured local shaft into base_link using the right TCP."""
+    return (rotation[..., 1, :, :] @ axis_tcp.to(rotation).unsqueeze(-1)).squeeze(-1)
 
 
 def _shaft_angle(shaft: Tensor, target: Tensor, valid: Tensor) -> Tensor:
@@ -212,7 +209,8 @@ def _right_tcp_loss(position: Tensor, rotation: Tensor, batch: dict[str, Tensor]
         delta = right - vector("point_target")
         lateral = delta - (delta * axis).sum(-1, keepdim=True) * axis
         residual = torch.where(turn.unsqueeze(-1), delta, lateral)
-        tilt = _shaft_angle(_key_shaft(rotation).to(axis), axis, valid)
+        shaft = _key_shaft(rotation, vector("shaft_axis_tcp"))
+        tilt = _shaft_angle(shaft.to(axis), axis, valid)
         return _masked_mean(residual.square().sum(-1) + (length * tilt).square(), valid)
     elif mask_key == "stable_turn_mask":
         # Legacy TASK1 exports have no shaft direction or insertion labels.
@@ -249,7 +247,7 @@ def _grasp_loss(position: Tensor, rotation: Tensor, batch: dict[str, Tensor], le
 
 
 PRIOR_LABELS = {
-    "stable_seat_mask": {"point_target": (3,), "shaft_axis": (3,),
+    "stable_seat_mask": {"point_target": (3,), "shaft_axis": (3,), "shaft_axis_tcp": (3,),
                          "stable_seat_mask": (1,), "stable_turn_mask": (1,)},
     "stable_turn_mask": {"point_target": (3,), "stable_turn_mask": (1,)},
     "stable_insert_mask": {"line_axis": (3,), "line_target": (3,), "stable_insert_mask": (1,)},
@@ -261,9 +259,10 @@ PRIOR_LABELS = {
 def prior_mask_key(features):
     """The mask, not the dataset or run name, selects the STAND geometry."""
     keys = PRIOR_LABELS.keys() & features.keys()
-    if "stable_seat_mask" in keys or "shaft_axis" in features:
-        if not PRIOR_LABELS["stable_seat_mask"].keys() <= features.keys():
-            raise ValueError("TASK1 needs point_target, shaft_axis, stable_seat_mask and stable_turn_mask together.")
+    if "stable_seat_mask" in keys or "shaft_axis" in features or "shaft_axis_tcp" in features:
+        missing = PRIOR_LABELS["stable_seat_mask"].keys() - features.keys()
+        if missing:
+            raise ValueError(f"TASK1 two-phase TGW is missing {sorted(missing)}. Reconvert the repaired bags.")
         keys.remove("stable_turn_mask")  # Both phases belong to the same TASK1 prior.
     if len(keys) != 1:
         raise ValueError(f"Expected exactly one STAND mask from {list(PRIOR_LABELS)}, got {sorted(keys)}.")

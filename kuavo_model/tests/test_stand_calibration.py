@@ -72,7 +72,7 @@ class CalibrationTest(unittest.TestCase):
         axis = torch.tensor([1., 0., 0.]).expand(len(q), 3)
         def measure(seat, turn):
             ds = dataset(q, point_target=torch.zeros_like(axis), stable_seat_mask=seat,
-                         stable_turn_mask=turn, shaft_axis=axis)
+                         stable_turn_mask=turn, shaft_axis=axis, shaft_axis_tcp=axis)
             return calibrate_lengths(ds, StandExtraLossConfig(0., .1),
                                      NormalizationMode.MEAN_STD).task_geometry
 
@@ -85,6 +85,28 @@ class CalibrationTest(unittest.TestCase):
         self.assertLess(both, turn_only)
         with self.assertRaisesRegex(ValueError, "overlap"):
             measure(t <= 15, t >= 15)
+
+    def test_unlock_calibrates_with_each_episodes_local_axis(self):
+        q = commands()
+        axis = torch.tensor([1., 0., 0.]).expand(len(q), 3)
+
+        def measure(local):
+            ds = dataset(q, point_target=torch.zeros_like(axis), shaft_axis=axis, shaft_axis_tcp=local,
+                         stable_seat_mask=torch.zeros(len(q), dtype=torch.bool),
+                         stable_turn_mask=torch.ones(len(q), dtype=torch.bool))
+            return calibrate_lengths(ds, StandExtraLossConfig(), NormalizationMode.MEAN_STD)
+
+        original = measure(axis)
+        mixed = axis.clone()
+        mixed[50:] = torch.tensor([0., 1., 0.])
+        changed = measure(mixed)
+        self.assertEqual(original.absolute, changed.absolute)
+        self.assertNotAlmostEqual(original.task_geometry, changed.task_geometry)
+        mixed[51] = axis[0]
+        with self.assertRaisesRegex(ValueError, "constant shaft_axis_tcp"):
+            measure(mixed)
+        with self.assertRaisesRegex(ValueError, "unit shaft_axis_tcp"):
+            measure(axis * .5)
 
     def test_grasp_trims_episodes_and_excludes_grasp_stage(self):
         q = commands()

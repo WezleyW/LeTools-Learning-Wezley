@@ -45,7 +45,7 @@ def _sample_indices(data, margin, mask_key=None):
     return torch.cat(samples)
 
 
-def _energies(q, perturbations, key, axis, turn=None):
+def _energies(q, perturbations, key, axis, turn=None, axis_tcp=None):
     """Squared position and angle changes for one joint perturbation at a time."""
     pos, rot = whole_body_fk(q[:, None])
     shifted_pos, shifted_rot = whole_body_fk(q[:, None] + perturbations)
@@ -55,7 +55,7 @@ def _energies(q, perturbations, key, axis, turn=None):
         transverse = delta - (delta * axis).sum(-1, keepdim=True) * axis
         if key == "stable_seat_mask":
             delta = torch.where(turn[:, None, None], delta, transverse)
-            before, after = _key_shaft(rot), _key_shaft(shifted_rot)
+            before, after = _key_shaft(rot, axis_tcp), _key_shaft(shifted_rot, axis_tcp)
         else:
             delta = transverse
             before, after = rot[..., 1, :, 1], shifted_rot[..., 1, :, 1]
@@ -74,8 +74,7 @@ def _estimate(data, actions, perturbations, margin, key=None):
     frames = _sample_indices(data, margin, key)
     energy = actions.new_zeros(2)
     for indices in frames.split(256):
-        axis = None
-        turn = None
+        axis = turn = axis_tcp = None
         if key in ("stable_insert_mask", "stable_seat_mask"):
             name = "shaft_axis" if key == "stable_seat_mask" else "line_axis"
             axis = data[name][indices].double().unsqueeze(1)
@@ -83,7 +82,8 @@ def _estimate(data, actions, perturbations, margin, key=None):
                 raise ValueError(f"STAND calibration requires unit {name} vectors.")
             if key == "stable_seat_mask":
                 turn = data["stable_turn_mask"][indices]
-        energy += _energies(actions[indices], perturbations, key, axis, turn)
+                axis_tcp = data["shaft_axis_tcp"][indices].double().unsqueeze(1)
+        energy += _energies(actions[indices], perturbations, key, axis, turn, axis_tcp)
     # The common frame, hand and perturbation counts cancel in the ratio.
     if not torch.isfinite(energy).all() or (energy <= 1e-24 * len(frames)).any():
         raise ValueError(f"Cannot calibrate {key or 'AW'}: degenerate translation or rotation sensitivity.")
@@ -108,7 +108,7 @@ def calibrate_lengths(dataset, options, mode):
         if key == "stable_insert_mask":
             columns.append("line_axis")
         if key == "stable_seat_mask":
-            columns.extend(("shaft_axis", "stable_turn_mask"))
+            columns.extend(("shaft_axis", "shaft_axis_tcp", "stable_turn_mask"))
     data = dataset.select_columns(columns).with_format("torch")[:]
     q = data["action"].double()
     if not len(q) or q.shape != (len(q), 20) or not torch.isfinite(q).all():
@@ -130,11 +130,18 @@ def calibrate_lengths(dataset, options, mode):
     margin = round(RAMP_SECONDS * dataset.meta.fps)
     if key == "stable_seat_mask":
         # Match the two training windows without leaking across episode boundaries.
+        ids = data["episode_index"].flatten()
+        for name in ("shaft_axis", "shaft_axis_tcp"):
+            axes = data[name].double()
+            if axes.shape != (len(q), 3) or not torch.all((axes.norm(dim=-1) - 1.).abs() <= 1e-5):
+                raise ValueError(f"TASK1 requires unit {name} vectors.")
+            if ((ids[1:] == ids[:-1]) & (axes[1:] != axes[:-1]).any(-1)).any():
+                raise ValueError(f"TASK1 requires constant {name} within each episode.")
         seat = data[key].bool().flatten()
         turn = data["stable_turn_mask"].bool().flatten()
         if (seat & turn).any():
             raise ValueError("TASK1 seat and turn masks cannot overlap.")
-        _, counts = torch.unique_consecutive(data["episode_index"].flatten(), return_counts=True)
+        _, counts = torch.unique_consecutive(ids, return_counts=True)
         windows = []
         for s, t in zip(seat.split(counts.tolist()), turn.split(counts.tolist())):
             pair = torch.nn.functional.pad(torch.stack((s, t)), (margin, margin))

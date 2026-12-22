@@ -26,6 +26,7 @@ PLANE_FEATURES = {
 POINT_TARGET = "point_target"
 TURN_MASK = "stable_turn_mask"
 SHAFT_AXIS = "shaft_axis"
+SHAFT_AXIS_TCP = "shaft_axis_tcp"
 SEAT_MASK = "stable_seat_mask"
 STAGE_TOPIC = "/auto_collect/command"
 LINE_AXIS = "line_axis"
@@ -34,6 +35,7 @@ INSERT_MASK = "stable_insert_mask"
 POINT_FEATURES = {
     POINT_TARGET: {"dtype": "float32", "shape": (3,), "names": ["x", "y", "z"]},
     SHAFT_AXIS: {"dtype": "float32", "shape": (3,), "names": ["x", "y", "z"]},
+    SHAFT_AXIS_TCP: {"dtype": "float32", "shape": (3,), "names": ["x", "y", "z"]},
     SEAT_MASK: {"dtype": "bool", "shape": (1,), "names": ["seat"]},
     TURN_MASK: {"dtype": "bool", "shape": (1,), "names": ["turn"]},
 }
@@ -54,6 +56,7 @@ _TOPIC_TYPES = {
     "/" + WIPE_MASK: "std_msgs/Bool",
     "/" + POINT_TARGET: "std_msgs/Float64MultiArray",
     "/" + SHAFT_AXIS: "std_msgs/Float64MultiArray",
+    "/" + SHAFT_AXIS_TCP: "std_msgs/Float64MultiArray",
     "/" + SEAT_MASK: "std_msgs/Bool",
     "/" + TURN_MASK: "std_msgs/Bool",
     "/" + LINE_AXIS: "std_msgs/Float64MultiArray",
@@ -77,8 +80,9 @@ def annotation_kind(paths):
             present = set(topics) & _TOPIC_TYPES.keys()
             kind = next((k for k, features in FEATURES_BY_KIND.items()
                          if present == {"/" + key for key in features}), None)
-            if present == {"/" + POINT_TARGET, "/" + TURN_MASK}:
-                # Older repaired TASK1 bags carry the seat stage and axis separately.
+            if present in ({"/" + POINT_TARGET, "/" + TURN_MASK},
+                           {"/" + key for key in POINT_FEATURES if key != SHAFT_AXIS_TCP}):
+                # Older TASK1 bags require the matching per-round repair report.
                 kind = "point"
             if kind is None or any(topics[name].msg_type != _TOPIC_TYPES[name] for name in present):
                 raise AnnotationError(f"{path}: incomplete, mixed or incorrectly typed repair annotations")
@@ -105,7 +109,10 @@ def validate_dataset_features(features, kind):
 
 
 def _constant(name, data, path):
-    value = np.asarray(data, dtype=np.float64)
+    try:
+        value = np.asarray(data, dtype=np.float64)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise AnnotationError(f"{path}: invalid {name}") from exc
     if not np.isfinite(value).all() or np.any(np.abs(value) > np.finfo(np.float32).max):
         raise AnnotationError(f"{path}: invalid {name}")
     if name == REFERENCE:
@@ -117,9 +124,10 @@ def _constant(name, data, path):
                 or not np.allclose(rotation.T @ rotation, np.eye(3), rtol=0., atol=1e-5)
                 or not np.isclose(np.linalg.det(rotation), 1., rtol=0., atol=1e-5)):
             raise AnnotationError(f"{path}: invalid SE(3) command reference")
-    elif name in (PLANE_NORMAL, LINE_AXIS, SHAFT_AXIS):
+    elif name in (PLANE_NORMAL, LINE_AXIS, SHAFT_AXIS, SHAFT_AXIS_TCP):
         if value.shape != (3,) or not np.isclose(np.linalg.norm(value), 1., rtol=0., atol=1e-5):
-            raise AnnotationError(f"{path}: expected a unit {name} in base_link")
+            frame = "right TCP" if name == SHAFT_AXIS_TCP else "base_link"
+            raise AnnotationError(f"{path}: expected a unit {name} in {frame}")
     elif name in (POINT_TARGET, LINE_TARGET):
         if value.shape != (3,):
             raise AnnotationError(f"{path}: expected xyz for {name} in base_link")
@@ -128,8 +136,8 @@ def _constant(name, data, path):
     return value.astype(np.float32)
 
 
-def _legacy_unlock(path, point, arms, stages, turns):
-    """Read the old per-round STAND report and hold the recorded stage at each arm tick."""
+def _unlock_report(path, point, axis, seat_frames, turn_frames):
+    """Identify one repair of this round, not just another bag with the same name."""
     # Support the repair archive and its flat dataset/rosbag_*/round_NNNN.bag copy.
     if path.name == "episode_repaired.bag":
         candidates = [path.with_name("summary.json")]
@@ -142,28 +150,34 @@ def _legacy_unlock(path, point, arms, stages, turns):
             continue
         try:
             report = json.loads(candidate.read_text(encoding="utf-8"))
-            target = np.asarray(report.get("target_m"), dtype=np.float32) if isinstance(report, dict) else None
-        except (OSError, TypeError, ValueError) as exc:
+            if not isinstance(report, dict):
+                continue
+            target = np.asarray(report.get("target_m"), dtype=np.float32)
+            base = np.asarray(report.get("shaft_target_base"), dtype=np.float32)
+        except (OSError, TypeError, ValueError, OverflowError) as exc:
             raise AnnotationError(f"{path}: cannot read TASK1 repair report {candidate}") from exc
-        if target is None:
-            continue
         if (report.get("task") == "TASK1_unlock" and report.get("status") == "repaired"
                 and report.get("frame") == "base_link"
-                and np.array_equal(target, point)):
+                and ("round" not in report or report["round"] == "/".join(candidate.parts[-3:-1]))
+                and np.array_equal(target, point)
+                and (axis is None or np.array_equal(base, axis))
+                and report.get("seat_frames") == seat_frames
+                and report.get("stable_frames") == turn_frames):
             matches.append(report)
     if len(matches) != 1:
-        raise AnnotationError(f"{path}: need one matching TASK1 repair summary.json or native shaft_axis and stable_seat_mask")
-    report = matches[0]
-    axis = _constant(SHAFT_AXIS, report.get("shaft_target_base"), path)
+        raise AnnotationError(f"{path}: need one matching TASK1 repair summary.json with shaft_axis_tcp, found {len(matches)}")
+    return matches[0]
+
+
+def _legacy_seat_mask(path, arms, stages, turns):
+    """Hold the recorded stage at each arm tick for old two-field bags."""
     if not stages or stages[0][0] != arms[0][0]:
         raise AnnotationError(f"{path}: missing first recorded TASK1 stage")
     idx = np.searchsorted([ns for ns, _ in stages], [ns for ns, _ in arms], side="right") - 1
     selected = [stages[i][1] for i in idx]
-    if (selected.count("seat") != report.get("seat_frames")
-            or selected.count("turn") != report.get("stable_frames")
-            or any((stage == "turn") != turns[sec][0] for (_, sec), stage in zip(arms, selected))):
+    if any((stage == "turn") != turns[sec][0] for (_, sec), stage in zip(arms, selected)):
         raise AnnotationError(f"{path}: recorded stages disagree with TASK1 repair annotations")
-    return axis, {sec: (stage == "seat",) for (_, sec), stage in zip(arms, selected)}
+    return {sec: (stage == "seat",) for (_, sec), stage in zip(arms, selected)}
 
 
 @dataclass
@@ -221,9 +235,15 @@ class EpisodeAnnotations:
                 continue
             if not ticks or ticks != times:
                 raise AnnotationError(f"{path}: {key} does not match arm action receipts")
-        if legacy and POINT_TARGET in values:
-            values[SHAFT_AXIS], masks[SEAT_MASK] = _legacy_unlock(
-                Path(path), values[POINT_TARGET], arms, stages, masks[TURN_MASK])
+        if legacy:
+            masks[SEAT_MASK] = _legacy_seat_mask(path, arms, stages, masks[TURN_MASK])
+        if SHAFT_AXIS_TCP in constants and SHAFT_AXIS_TCP not in values and POINT_TARGET in values:
+            report = _unlock_report(Path(path), values[POINT_TARGET], values.get(SHAFT_AXIS),
+                                    sum(v[0] for v in masks[SEAT_MASK].values()),
+                                    sum(v[0] for v in masks[TURN_MASK].values()))
+            if legacy:
+                values[SHAFT_AXIS] = _constant(SHAFT_AXIS, report.get("shaft_target_base"), path)
+            values[SHAFT_AXIS_TCP] = _constant(SHAFT_AXIS_TCP, report.get(SHAFT_AXIS_TCP), path)
         if values.keys() != constants:
             raise AnnotationError(f"{path}: missing reference {constants - values.keys()}")
         if SEAT_MASK in masks and any(bits[0] and masks[TURN_MASK][sec][0]
