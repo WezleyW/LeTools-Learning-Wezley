@@ -75,6 +75,7 @@ from kuavo_data.common.h265_utils import (
     trim_main_timestamps_strict,
 )
 from kuavo_data.common.parallel_cvt import parallel_options, run_parallel_conversion
+from kuavo_data.lerobot_output import finalize_kuavo_output
 from rich.logging import RichHandler
 import logging
 
@@ -1278,6 +1279,7 @@ def main(cfg: DictConfig):
                 chunk_size=chunk_size,
                 platform_type=kuavo.PLATFORM_TYPE,
             )
+        finalize_kuavo_output(output_dir)
         log_print.info("Normal conversion completed!")
         return
 
@@ -1302,6 +1304,7 @@ def main(cfg: DictConfig):
             chunk_size=chunk_size,
             platform_type=kuavo.PLATFORM_TYPE,
         )
+        finalize_kuavo_output(resume_target)
         log_print.info("Resume conversion completed!")
         return
 
@@ -1309,6 +1312,7 @@ def main(cfg: DictConfig):
         if not merge_sources:
             raise ValueError("merge mode requires `rosbag.lerobot_dir_merge` with at least two dataset directories.")
         merge_lerobot_datasets(merge_sources, output_dir)
+        finalize_kuavo_output(output_dir)
         log_print.info("Merge completed!")
         return
 
