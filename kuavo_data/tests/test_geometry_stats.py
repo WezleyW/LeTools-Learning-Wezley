@@ -20,13 +20,15 @@ FEATURES_BY_KIND = runpy.run_path(str(Path(__file__).parents[1] / "common/grasp_
 
 class GeometryStatsTest(unittest.TestCase):
     def test_both_writers_keep_references_constant_and_masks_dynamic(self):
-        for kind in ("point", "line", "plane", "grasp"):
+        for kind in ("point", "point_hybrid", "line", "plane", "grasp"):
             features = {"action": {"dtype": "float32"}, **FEATURES_BY_KIND[kind]}
             data = {"action": np.arange(288, dtype=np.float32)[:, None]}
             for key, spec in FEATURES_BY_KIND[kind].items():
                 if spec["dtype"] == "bool":
                     data[key] = np.zeros((288, *spec["shape"]), dtype=bool)
                     data[key][144:] = True
+                    if key == "key_axis_mask":
+                        data[key][:, 0] = ~data[key][:, 1]
                 else:
                     data[key] = np.full((288, *spec["shape"]), 0.9999977, dtype=np.float32)
 
@@ -53,6 +55,7 @@ class GeometryStatsTest(unittest.TestCase):
         np.testing.assert_allclose(stats["std"], frames.std(axis=0), rtol=1e-10)
 
     def test_rejects_varying_geometry_in_one_episode(self):
-        for key in ("point_target", "shaft_axis", "shaft_axis_tcp", "line_axis", "line_target"):
+        for key in ("point_target", "shaft_axis", "shaft_axis_tcp", "insertion_axis_base",
+                    "insertion_axis_tcp", "insertion_anchor_m", "line_axis", "line_target"):
             with self.subTest(key=key), self.assertRaisesRegex(ValueError, key):
                 patches.repair_annotation_stats(key, np.eye(3, dtype=np.float32))

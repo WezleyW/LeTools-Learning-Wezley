@@ -36,6 +36,40 @@ def commands():
 
 
 class CalibrationTest(unittest.TestCase):
+    def test_hybrid_calibration_uses_selected_axes_excluding_crossover(self):
+        q = commands()
+        x, y, z = torch.eye(3)
+        t = torch.arange(len(q)) % 50
+        frames = torch.stack((t < 17, t >= 21), dim=-1)
+        fields = dict(point_target=torch.zeros(len(q), 3), stable_seat_mask=t < 22,
+                      stable_turn_mask=t >= 22, shaft_axis=x.expand(len(q), 3),
+                      shaft_axis_tcp=z.expand(len(q), 3), key_axis_mask=frames,
+                      insertion_axis_base=y.expand(len(q), 3), insertion_axis_tcp=x.expand(len(q), 3),
+                      insertion_anchor_m=torch.zeros(len(q), 3))
+        opts = StandExtraLossConfig(.1, .1)
+        def measure(**update):
+            return calibrate_lengths(dataset(q, **{**fields, **update}), opts, NormalizationMode.MEAN_STD)
+
+        from kuavo_model import stand_calibration as calibration
+        with patch.object(calibration, "_estimate", wraps=calibration._estimate) as estimate:
+            lengths = measure()
+            sampled = estimate.call_args.args[0]
+            expected = (t >= 12) & (t < 38) & frames.any(-1)
+            torch.testing.assert_close(sampled["stable_seat_mask"], expected)
+            torch.testing.assert_close(sampled["stable_turn_mask"], (t >= 34) & (t < 38))
+            use_insert = expected & frames[:, 0]
+            torch.testing.assert_close(sampled["shaft_axis"], torch.where(use_insert[:, None], y, x))
+            torch.testing.assert_close(sampled["shaft_axis_tcp"], torch.where(use_insert[:, None], x, z))
+        changed = measure(insertion_axis_base=z.expand(len(q), 3))
+        self.assertEqual(lengths.absolute, changed.absolute)
+        self.assertNotAlmostEqual(lengths.task_geometry, changed.task_geometry)
+        with self.assertRaisesRegex(ValueError, "key_axis_mask"):
+            measure(key_axis_mask=torch.ones_like(frames))
+        with self.assertRaisesRegex(ValueError, "No valid"):
+            measure(key_axis_mask=torch.zeros_like(frames))
+        with self.assertRaisesRegex(ValueError, "unit insertion_axis_tcp"):
+            measure(insertion_axis_tcp=.5 * x.expand(len(q), 3))
+
     def test_only_wrist_roll_gives_known_lever_arm(self):
         # Right joint 7 rotates about Y. Its TCP offset perpendicular to Y
         # gives the infinitesimal position/angle ratio directly.

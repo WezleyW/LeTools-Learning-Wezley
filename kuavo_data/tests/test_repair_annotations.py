@@ -40,6 +40,54 @@ class TestAnnotations(unittest.TestCase):
         self.extra = [row("shaft_axis", 0, [-1, 0, 0])]
         self.extra += [row("stable_seat_mask", i, i in (1, 2)) for i in range(4)]
 
+    def hybrid_rows(self, selectors=((0, 0), (1, 0), (0, 0), (0, 1))):
+        return self.base + self.extra + [
+            row("shaft_axis_tcp", 0, [.6, .8, 0]),
+            row("insertion_axis_base", 0, [-.8, .6, 0]),
+            row("insertion_axis_tcp", 0, [0., 1., 0.]),
+            row("insertion_anchor_m", 0, [.47, .25, 1.]),
+        ] + [row("key_axis_mask", i, data) for i, data in enumerate(selectors)]
+
+    def test_hybrid_selectors_follow_actions_not_turn_mask(self):
+        self.assertEqual(ann.POINT_HYBRID_FEATURES["key_axis_mask"]["names"], ["insertion", "shared"])
+        for selectors in ([(0, 0), (1, 0), (0, 0), (0, 1)], [(0, 0), (1, 0), (0, 1), (0, 1)]):
+            ep = read(self.hybrid_rows(selectors), "point_hybrid")
+            for i, bits in enumerate(selectors):
+                frame = ep.at_action(i / 1000.)
+                self.assertEqual(frame.keys(), ann.POINT_HYBRID_FEATURES.keys())
+                np.testing.assert_array_equal(frame["key_axis_mask"], bits)
+                self.assertEqual(frame["key_axis_mask"].dtype, np.bool_)
+                np.testing.assert_array_equal(frame["stable_seat_mask"], [i in (1, 2)])
+                np.testing.assert_array_equal(frame["stable_turn_mask"], [i == 3])
+                np.testing.assert_allclose(frame["shaft_axis_tcp"], [.6, .8, 0.])
+                np.testing.assert_allclose(frame["shaft_axis"], [-1., 0., 0.])
+                np.testing.assert_allclose(frame["point_target"], [.5, .25, 1.])
+                np.testing.assert_allclose(frame["insertion_axis_tcp"], [0., 1., 0.])
+                np.testing.assert_allclose(frame["insertion_axis_base"], [-.8, .6, 0.])
+                np.testing.assert_allclose(frame["insertion_anchor_m"], [.47, .25, 1.])
+
+    def test_reject_partial_or_invalid_hybrid_labels(self):
+        rows = self.hybrid_rows()
+        for name in ann.POINT_HYBRID_FEATURES:
+            with self.subTest(missing=name), self.assertRaises(ann.AnnotationError):
+                read([r for r in rows if r[0] != "/" + name], "point_hybrid")
+        for key, invalid in (("insertion_axis_base", [0., 0., 0.]),
+                             ("insertion_axis_tcp", [0., .9, 0.]),
+                             ("insertion_anchor_m", [0., np.nan, 0.])):
+            with self.subTest(key=key), self.assertRaises(ann.AnnotationError):
+                read([r for r in rows if r[0] != "/" + key] + [row(key, 0, invalid)], "point_hybrid")
+        for tick, invalid in ((0, (0, 1)), (1, (1, 1)), (1, (0, 2)), (1, (1,)), (3, (1, 0))):
+            bad = list(rows)
+            bad[-4 + tick] = row("key_axis_mask", tick, invalid)
+            with self.subTest(tick=tick, invalid=invalid), self.assertRaises(ann.AnnotationError):
+                read(bad, "point_hybrid")
+        with self.assertRaisesRegex(ann.AnnotationError, "receipts"):
+            read(rows[:-1], "point_hybrid")
+        with self.assertRaises(ann.AnnotationError):
+            ann.validate_dataset_features(ann.POINT_FEATURES, "point_hybrid")
+        with self.assertRaises(ann.AnnotationError):
+            ann.validate_dataset_features(ann.POINT_HYBRID_FEATURES, "point")
+
     def test_native_and_legacy_point_agree(self):
         tcp = [.6, .8, 0.]
         direct = read(self.base + self.extra + [row("shaft_axis_tcp", 0, tcp)])

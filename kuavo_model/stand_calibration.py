@@ -7,8 +7,8 @@ import torch
 from lerobot.configs.types import NormalizationMode
 
 from kuavo_model.grasp_prior import (
-    RAMP_SECONDS, _key_shaft, _right_in_left, _rotation_angle, prior_mask_key, stable_core_mask,
-    unlock_core_masks, whole_body_fk,
+    KEY_AXIS_LABELS, RAMP_SECONDS, _key_shaft, _right_in_left, _rotation_angle, prior_mask_key,
+    stable_core_mask, unlock_axis_selection, unlock_core_masks, whole_body_fk,
 )
 
 
@@ -109,6 +109,8 @@ def calibrate_lengths(dataset, options, mode):
             columns.append("line_axis")
         if key == "stable_seat_mask":
             columns.extend(("shaft_axis", "shaft_axis_tcp", "stable_turn_mask"))
+            if "key_axis_mask" in dataset.meta.features:
+                columns.extend(KEY_AXIS_LABELS)
     data = dataset.select_columns(columns).with_format("torch")[:]
     q = data["action"].double()
     if not len(q) or q.shape != (len(q), 20) or not torch.isfinite(q).all():
@@ -131,7 +133,10 @@ def calibrate_lengths(dataset, options, mode):
     if key == "stable_seat_mask":
         # Match the two training windows without leaking across episode boundaries.
         ids = data["episode_index"].flatten()
-        for name in ("shaft_axis", "shaft_axis_tcp"):
+        axes_to_check = ["shaft_axis", "shaft_axis_tcp"]
+        if "key_axis_mask" in data:
+            axes_to_check.extend(("insertion_axis_base", "insertion_axis_tcp"))
+        for name in axes_to_check:
             axes = data[name].double()
             if axes.shape != (len(q), 3) or not torch.all((axes.norm(dim=-1) - 1.).abs() <= 1e-5):
                 raise ValueError(f"TASK1 requires unit {name} vectors.")
@@ -147,7 +152,21 @@ def calibrate_lengths(dataset, options, mode):
             pair = torch.nn.functional.pad(torch.stack((s, t)), (margin, margin))
             windows.append(unlock_core_masks(pair[:1], pair[1:], torch.zeros_like(pair[:1]), len(s)))
         core4, core5 = (torch.cat(rows, dim=1).flatten() for rows in zip(*windows))
-        data[key] = core4 | core5
+        supervised = core4 | core5
+        if "key_axis_mask" in data:
+            anchor = data["insertion_anchor_m"]
+            if (anchor.shape != (len(q), 3) or not torch.isfinite(anchor).all()
+                    or ((ids[1:] == ids[:-1]) & (anchor[1:] != anchor[:-1]).any(-1)).any()):
+                raise ValueError("TASK1 requires a constant finite insertion_anchor_m per episode.")
+            mask = data["key_axis_mask"]
+            selected, supervised = unlock_axis_selection(mask, core4, core5)
+            insertion, shared = mask.bool().unbind(-1)
+            if ((insertion & shared) | (insertion & ~seat) | (shared & ~(seat | turn))).any():
+                raise ValueError("TASK1 key_axis_mask must be exclusive and aligned to the active stages.")
+            # Select the same base and wrist axes as the loss, before sampling frames.
+            for common, separate in (("shaft_axis", "insertion_axis_base"), ("shaft_axis_tcp", "insertion_axis_tcp")):
+                data[common] = torch.where(selected[:, None], data[separate], data[common])
+        data[key] = supervised
         data["stable_turn_mask"] = core5
         margin = 0  # The two masks above are already trimmed.
     return OrientationLengths(

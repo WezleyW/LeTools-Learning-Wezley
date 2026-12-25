@@ -38,6 +38,18 @@ def unlock_core_masks(seat, turn, padding, horizon):
     return active & ~axial, axial
 
 
+def unlock_axis_selection(mask: Tensor, four: Tensor, five: Tensor) -> tuple[Tensor, Tensor]:
+    """Scheme D: choose one physical axis per supervised frame, not per chunk.
+
+    The two-channel action-aligned mask is zero during the axis crossover.
+    Keep the existing four-DoF constraint while the fifth ramps in.
+    """
+    if mask.shape != (*four.shape, 2):
+        raise ValueError("key_axis_mask must have two channels per action.")
+    insertion, shared = mask.bool().unbind(-1)
+    return insertion & four, (insertion ^ shared) & (four | (shared & five))
+
+
 # Joint and TCP origins from biped_s400062.urdf, starting at waist_yaw_link.
 # All origin RPYs are zero. Offsets are ordered [joint or TCP, left/right, xyz].
 _ORIGINS = (
@@ -202,14 +214,22 @@ def _right_tcp_loss(position: Tensor, rotation: Tensor, batch: dict[str, Tensor]
 
     valid = phase(mask_key)
     if mask_key == "stable_seat_mask":
-        # TASK1: the feed line passes through the turn anchor. Only turn locks depth.
+        # Before the switch, use the insertion line through the measured centre,
+        # not the press-offset turn target. Older bags have one common axis.
         turn = phase("stable_turn_mask")
-        valid = valid | turn
-        axis = vector("shaft_axis")
-        delta = right - vector("point_target")
+        axis, local, anchor = vector("shaft_axis"), vector("shaft_axis_tcp"), vector("point_target")
+        if "key_axis_mask" in batch:
+            use_insertion, valid = unlock_axis_selection(batch["key_axis_mask"], valid, turn)
+            choose = use_insertion.unsqueeze(-1)
+            axis = torch.where(choose, vector("insertion_axis_base"), axis)
+            local = torch.where(choose, vector("insertion_axis_tcp"), local)
+            anchor = torch.where(choose, vector("insertion_anchor_m"), anchor)
+        else:
+            valid = valid | turn
+        delta = right - anchor
         lateral = delta - (delta * axis).sum(-1, keepdim=True) * axis
         residual = torch.where(turn.unsqueeze(-1), delta, lateral)
-        shaft = _key_shaft(rotation, vector("shaft_axis_tcp"))
+        shaft = _key_shaft(rotation, local)
         tilt = _shaft_angle(shaft.to(axis), axis, valid)
         return _masked_mean(residual.square().sum(-1) + (length * tilt).square(), valid)
     elif mask_key == "stable_turn_mask":
@@ -255,12 +275,21 @@ PRIOR_LABELS = {
     "stable_grasp_mask": {"command_reference_right_in_left": (4, 4), "stable_grasp_mask": (4,)},
 }
 
+KEY_AXIS_LABELS = {
+    "insertion_axis_base": (3,), "insertion_axis_tcp": (3,),
+    "insertion_anchor_m": (3,), "key_axis_mask": (2,),
+}
+
 
 def prior_mask_key(features):
     """The mask, not the dataset or run name, selects the STAND geometry."""
     keys = PRIOR_LABELS.keys() & features.keys()
-    if "stable_seat_mask" in keys or "shaft_axis" in features or "shaft_axis_tcp" in features:
-        missing = PRIOR_LABELS["stable_seat_mask"].keys() - features.keys()
+    hybrid = bool(KEY_AXIS_LABELS.keys() & features.keys())
+    if hybrid or "stable_seat_mask" in keys or "shaft_axis" in features or "shaft_axis_tcp" in features:
+        required = PRIOR_LABELS["stable_seat_mask"]
+        if hybrid:
+            required = {**required, **KEY_AXIS_LABELS}
+        missing = required.keys() - features.keys()
         if missing:
             raise ValueError(f"TASK1 two-phase TGW is missing {sorted(missing)}. Reconvert the repaired bags.")
         keys.remove("stable_turn_mask")  # Both phases belong to the same TASK1 prior.

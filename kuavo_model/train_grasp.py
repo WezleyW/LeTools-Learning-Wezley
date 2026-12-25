@@ -20,7 +20,7 @@ from lerobot.types import TransitionKey
 from lerobot.utils.import_utils import register_third_party_plugins
 
 from kuavo_model.grasp_prior import (
-    PRIOR_LABELS, RAMP_SECONDS, absolute_pose_loss, prior_mask_key, stable_core_mask,
+    KEY_AXIS_LABELS, PRIOR_LABELS, RAMP_SECONDS, absolute_pose_loss, prior_mask_key, stable_core_mask,
     task_geometry_loss, unlock_core_masks, whole_body_fk,
 )
 from kuavo_model.stand_calibration import OrientationLengths, calibrate_lengths
@@ -96,7 +96,8 @@ def migrate_checkpoint_prior(data):
 
 
 def prior_labels(features):
-    return PRIOR_LABELS[prior_mask_key(features)]
+    labels = PRIOR_LABELS[prior_mask_key(features)]
+    return {**labels, **KEY_AXIS_LABELS} if "key_axis_mask" in features else labels
 
 
 def validate_actions(meta):
@@ -121,6 +122,10 @@ def prior_timestamps(meta, offsets):
     if "stable_grasp_mask" in labels:
         if list(meta.features["stable_grasp_mask"].get("names") or ()) != ["grasp", "lift", "transfer", "lower"]:
             raise ValueError("stable_grasp_mask must use the order grasp, lift, transfer, lower.")
+    if "key_axis_mask" in labels:
+        names = meta.features["key_axis_mask"].get("names")
+        if names is not None and list(names) != ["insertion", "shared"]:
+            raise ValueError("key_axis_mask must use the order insertion, shared.")
     times = offsets["action"]
     windows = {**offsets, **{k: times for k in labels}}
     if prior_mask_key(labels) == "stable_turn_mask":
@@ -129,7 +134,7 @@ def prior_timestamps(meta, offsets):
     margin = round(RAMP_SECONDS * meta.fps)
     start = round(times[0] * meta.fps)
     for key in labels:
-        if key.endswith("_mask"):
+        if key.endswith("_mask") and key != "key_axis_mask":
             windows[key] = [i / meta.fps for i in range(start - margin, start + len(times) + margin)]
     return windows
 

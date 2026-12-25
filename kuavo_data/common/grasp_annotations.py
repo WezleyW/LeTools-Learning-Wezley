@@ -28,6 +28,10 @@ TURN_MASK = "stable_turn_mask"
 SHAFT_AXIS = "shaft_axis"
 SHAFT_AXIS_TCP = "shaft_axis_tcp"
 SEAT_MASK = "stable_seat_mask"
+INSERTION_AXIS_BASE = "insertion_axis_base"
+INSERTION_AXIS_TCP = "insertion_axis_tcp"
+INSERTION_ANCHOR = "insertion_anchor_m"
+KEY_AXIS_MASK = "key_axis_mask"
 STAGE_TOPIC = "/auto_collect/command"
 LINE_AXIS = "line_axis"
 LINE_TARGET = "line_target"
@@ -39,6 +43,16 @@ POINT_FEATURES = {
     SEAT_MASK: {"dtype": "bool", "shape": (1,), "names": ["seat"]},
     TURN_MASK: {"dtype": "bool", "shape": (1,), "names": ["turn"]},
 }
+# TASK1 scheme D: the original references describe the shared-axis solution.
+# The selector is separate from the 4/5-DoF stage masks: a seated key may
+# already use the shared axis before turning. Neither axis applies mid-blend.
+POINT_HYBRID_FEATURES = {
+    **POINT_FEATURES,
+    INSERTION_AXIS_BASE: {"dtype": "float32", "shape": (3,), "names": ["x", "y", "z"]},
+    INSERTION_AXIS_TCP: {"dtype": "float32", "shape": (3,), "names": ["x", "y", "z"]},
+    INSERTION_ANCHOR: {"dtype": "float32", "shape": (3,), "names": ["x", "y", "z"]},
+    KEY_AXIS_MASK: {"dtype": "bool", "shape": (2,), "names": ["insertion", "shared"]},
+}
 LINE_FEATURES = {
     LINE_AXIS: {"dtype": "float32", "shape": (3,), "names": ["x", "y", "z"]},
     LINE_TARGET: {"dtype": "float32", "shape": (3,), "names": ["x", "y", "z"]},
@@ -46,7 +60,7 @@ LINE_FEATURES = {
 }
 FEATURES_BY_KIND = {
     "none": {}, "grasp": FEATURES, "plane": PLANE_FEATURES,
-    "point": POINT_FEATURES, "line": LINE_FEATURES,
+    "point": POINT_FEATURES, "point_hybrid": POINT_HYBRID_FEATURES, "line": LINE_FEATURES,
 }
 _TOPIC_TYPES = {
     "/" + REFERENCE: "std_msgs/Float64MultiArray",
@@ -57,6 +71,10 @@ _TOPIC_TYPES = {
     "/" + POINT_TARGET: "std_msgs/Float64MultiArray",
     "/" + SHAFT_AXIS: "std_msgs/Float64MultiArray",
     "/" + SHAFT_AXIS_TCP: "std_msgs/Float64MultiArray",
+    "/" + INSERTION_AXIS_BASE: "std_msgs/Float64MultiArray",
+    "/" + INSERTION_AXIS_TCP: "std_msgs/Float64MultiArray",
+    "/" + INSERTION_ANCHOR: "std_msgs/Float64MultiArray",
+    "/" + KEY_AXIS_MASK: "std_msgs/UInt8MultiArray",
     "/" + SEAT_MASK: "std_msgs/Bool",
     "/" + TURN_MASK: "std_msgs/Bool",
     "/" + LINE_AXIS: "std_msgs/Float64MultiArray",
@@ -124,11 +142,11 @@ def _constant(name, data, path):
                 or not np.allclose(rotation.T @ rotation, np.eye(3), rtol=0., atol=1e-5)
                 or not np.isclose(np.linalg.det(rotation), 1., rtol=0., atol=1e-5)):
             raise AnnotationError(f"{path}: invalid SE(3) command reference")
-    elif name in (PLANE_NORMAL, LINE_AXIS, SHAFT_AXIS, SHAFT_AXIS_TCP):
+    elif name in (PLANE_NORMAL, LINE_AXIS, SHAFT_AXIS, SHAFT_AXIS_TCP, INSERTION_AXIS_BASE, INSERTION_AXIS_TCP):
         if value.shape != (3,) or not np.isclose(np.linalg.norm(value), 1., rtol=0., atol=1e-5):
-            frame = "right TCP" if name == SHAFT_AXIS_TCP else "base_link"
+            frame = "right TCP" if name in (SHAFT_AXIS_TCP, INSERTION_AXIS_TCP) else "base_link"
             raise AnnotationError(f"{path}: expected a unit {name} in {frame}")
-    elif name in (POINT_TARGET, LINE_TARGET):
+    elif name in (POINT_TARGET, LINE_TARGET, INSERTION_ANCHOR):
         if value.shape != (3,):
             raise AnnotationError(f"{path}: expected xyz for {name} in base_link")
     elif name == PLANE_TARGET:
@@ -198,7 +216,7 @@ class EpisodeAnnotations:
         values, arms, stages = {}, [], []
         with Bag(str(path)) as bag:
             topics = [ARM_TOPIC, *_TOPIC_TYPES]
-            legacy = SEAT_MASK in fields and not bag.get_type_and_topic_info(
+            legacy = KEY_AXIS_MASK not in masks and SEAT_MASK in fields and not bag.get_type_and_topic_info(
                 ["/" + SHAFT_AXIS, "/" + SEAT_MASK]).topics
             if legacy:
                 topics.append(STAGE_TOPIC)
@@ -219,7 +237,7 @@ class EpisodeAnnotations:
                         raise AnnotationError(f"{path}: expected exactly one {name} at or before the first action")
                     values[name] = _constant(name, msg.data, path)
                 elif name in masks:
-                    bits = tuple(msg.data) if name == MASK else (msg.data,)
+                    bits = tuple(msg.data) if name in (MASK, KEY_AXIS_MASK) else (msg.data,)
                     if len(bits) != features[name]["shape"][0] or any(v not in (0, 1) for v in bits) or sum(bits) > 1:
                         raise AnnotationError(f"{path}: invalid {name} at {ns}")
                     seconds = stamp.to_sec()
@@ -237,7 +255,8 @@ class EpisodeAnnotations:
                 raise AnnotationError(f"{path}: {key} does not match arm action receipts")
         if legacy:
             masks[SEAT_MASK] = _legacy_seat_mask(path, arms, stages, masks[TURN_MASK])
-        if SHAFT_AXIS_TCP in constants and SHAFT_AXIS_TCP not in values and POINT_TARGET in values:
+        if (KEY_AXIS_MASK not in masks and SHAFT_AXIS_TCP in constants
+                and SHAFT_AXIS_TCP not in values and POINT_TARGET in values):
             report = _unlock_report(Path(path), values[POINT_TARGET], values.get(SHAFT_AXIS),
                                     sum(v[0] for v in masks[SEAT_MASK].values()),
                                     sum(v[0] for v in masks[TURN_MASK].values()))
@@ -249,6 +268,11 @@ class EpisodeAnnotations:
         if SEAT_MASK in masks and any(bits[0] and masks[TURN_MASK][sec][0]
                                       for sec, bits in masks[SEAT_MASK].items()):
             raise AnnotationError(f"{path}: seat and turn stages overlap")
+        if KEY_AXIS_MASK in masks:
+            for sec, (insertion, shared) in masks[KEY_AXIS_MASK].items():
+                seat = masks[SEAT_MASK][sec][0]
+                if (insertion and not seat) or (shared and not (seat or masks[TURN_MASK][sec][0])):
+                    raise AnnotationError(f"{path}: {KEY_AXIS_MASK} disagrees with TASK1 stage at {sec}")
         if LINE_AXIS in values and abs(values[LINE_AXIS] @ values[LINE_TARGET]) > 1e-5:
             raise AnnotationError(f"{path}: line_target must be perpendicular to line_axis")
         return cls(values, masks)

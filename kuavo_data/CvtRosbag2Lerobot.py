@@ -38,6 +38,7 @@
 """
 import lerobot_patches.custom_patches  # Ensure custom patches are applied, DON'T REMOVE THIS LINE!
 import os
+import sys
 import json
 import gc
 import shutil
@@ -83,6 +84,14 @@ log_print = logging.getLogger(__name__)
 
 
 def setup_logging():
+    # Noetic's findCaller can loop forever at the outermost frame with
+    # modern Python logging. Reuse the stdlib lookup in this offline process,
+    # including loggers already created by rosbag before Hydra starts.
+    if sys.version_info >= (3, 11):
+        ros_logger = getattr(sys.modules.get("rosgraph.roslogging"), "RospyLogger", None)
+        if ros_logger is not None:
+            ros_logger.findCaller = logging.Logger.findCaller
+
     root = logging.getLogger()
     root.handlers.clear()
     root.setLevel(logging.INFO)

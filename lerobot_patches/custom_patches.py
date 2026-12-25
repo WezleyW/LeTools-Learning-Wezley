@@ -89,9 +89,13 @@ def custom_sample_depth(data, sampled_indices):
     # Convert the list to a numpy array of shape (N, 1, H, W)
     return np.array(sampled_depth_maps)
 
-_REPAIR_MASKS = {"stable_seat_mask", "stable_turn_mask", "stable_insert_mask", "stable_wipe_mask", "stable_grasp_mask"}
+_REPAIR_MASKS = {
+    "stable_seat_mask", "stable_turn_mask", "key_axis_mask",
+    "stable_insert_mask", "stable_wipe_mask", "stable_grasp_mask",
+}
 _REPAIR_LABELS = _REPAIR_MASKS | {
     "point_target", "shaft_axis", "shaft_axis_tcp",
+    "insertion_axis_base", "insertion_axis_tcp", "insertion_anchor_m",
     "line_axis", "line_target",
     "plane_normal", "plane_target",
     "command_reference_right_in_left",

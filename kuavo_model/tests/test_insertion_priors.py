@@ -12,6 +12,59 @@ from kuavo_model.train_grasp import prior_labels, prior_timestamps, stable_core_
 
 
 class InsertionPriorTest(unittest.TestCase):
+    def test_hybrid_key_uses_insertion_then_shared_line_then_shared_point(self):
+        x, y, z = torch.eye(3, dtype=torch.float64)
+        insertion, turn = .4 * x, .7 * y
+        # Rotation 1: local X points along base Y. Rotation 2: local Y points along base Z.
+        first = torch.stack((y, -x, z), dim=1)
+        last = torch.stack((x, z, -y), dim=1)
+        rotation = torch.stack((first, first, first, last, last, first))[None, :, None].expand(1, 6, 2, 3, 3)
+        right = torch.stack((insertion + .08*y, insertion + .01*x, x, turn + .05*z,
+                             turn + .05*z, x)).requires_grad_()
+        position = right[None, :, None].expand(1, 6, 2, 3)
+        batch = {
+            "point_target": turn.expand(1, 6, 3), "shaft_axis": z.expand(1, 6, 3),
+            "shaft_axis_tcp": y.expand(1, 6, 3),
+            "insertion_anchor_m": insertion.expand(1, 6, 3), "insertion_axis_base": y.expand(1, 6, 3),
+            "insertion_axis_tcp": x.expand(1, 6, 3),
+            "key_axis_mask": torch.tensor([[[1, 0], [1, 0], [0, 0], [0, 1], [0, 1], [0, 1]]]),
+            "stable_seat_mask": torch.tensor([[1, 1, 1, 1, 0, 0]]),
+            "stable_turn_mask": torch.tensor([[0, 0, 0, 0, 1, 1]]),
+            "action_is_pad": torch.tensor([[0, 0, 0, 0, 0, 1]]),
+        }
+        loss = task_geometry_loss((position, rotation), batch)
+        self.assertAlmostEqual(loss.item(), (.01**2 + .05**2) / 4)
+        grad, = torch.autograd.grad(loss, right)
+        expected = torch.zeros_like(right)
+        expected[1], expected[4] = .005*x, .025*z
+        torch.testing.assert_close(grad, expected)
+        # A wrong insertion mount only affects the first two frames.
+        batch["insertion_axis_tcp"] = z.expand(1, 6, 3)
+        changed = task_geometry_loss((position, rotation), batch, length=.5)
+        self.assertAlmostEqual(changed.item(), loss.item() + .5 * (.5 * torch.pi / 2)**2)
+        batch["key_axis_mask"].zero_()
+        self.assertEqual(task_geometry_loss((position, rotation), batch).item(), 0.)
+
+    def test_hybrid_labels_match_action_horizon_without_extra_axis_padding(self):
+        names = [f"zarm_{side}{i}_link" if i < 8 else "grip"
+                 for side in ("l", "r") for i in range(1, 9)]
+        names += [f"wheel_lower_joint_{i}" for i in range(4)]
+        fields = ("insertion_anchor_m", "insertion_axis_base", "insertion_axis_tcp")
+        features = {k: {"shape": (3,)} for k in ("shaft_axis", "shaft_axis_tcp", "point_target", *fields)}
+        features.update(action={"shape": (20,), "names": names}, stable_seat_mask={"shape": (1,)},
+                        stable_turn_mask={"shape": (1,)}, key_axis_mask={"shape": (2,), "names": ["insertion", "shared"]})
+        meta = SimpleNamespace(fps=30, features=features)
+        times = [i / 30 for i in range(-1, 15)]
+        windows = prior_timestamps(meta, {"action": times})
+        self.assertEqual(len(windows["stable_seat_mask"]), len(times) + 24)
+        for key in (*fields, "key_axis_mask"):
+            self.assertEqual(windows[key], times)
+            with self.assertRaisesRegex(ValueError, key):
+                prior_labels({k: v for k, v in features.items() if k != key})
+        features["key_axis_mask"]["names"].reverse()
+        with self.assertRaisesRegex(ValueError, "insertion, shared"):
+            prior_timestamps(meta, {"action": times})
+
     def test_key_depth_and_twist_are_free_only_as_intended(self):
         axis = torch.tensor([.36, .8, -.48], dtype=torch.float64)
         side = torch.linalg.cross(axis, axis.new_tensor([0., 0., 1.]))
